@@ -264,12 +264,12 @@ func dispatchCallback(fn any, args []any) {
 	}()
 
 	for i := range numIn {
-		paramType := t.In(i)
-		if i < len(args) {
-			callArgs = append(callArgs, coerceValue(args[i], paramType))
-		} else {
-			callArgs = append(callArgs, reflect.Zero(paramType))
+		arg, err := callArg(args, i, t.In(i))
+		// a callback that cannot take the pushed values is not called with zeros
+		if err != nil {
+			return
 		}
+		callArgs = append(callArgs, arg)
 	}
 
 	_ = v.Call(callArgs)

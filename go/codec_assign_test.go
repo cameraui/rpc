@@ -331,51 +331,72 @@ var asgTargets = []reflect.Type{
 	reflect.TypeFor[map[string]string](),
 }
 
-func legacyCoerceValue(val any, target reflect.Type, pooled bool) reflect.Value {
+func roundTripCoerce(val any, target reflect.Type, pooled bool) (reflect.Value, bool) {
 	if val == nil {
-		return reflect.Zero(target)
+		return reflect.Zero(target), true
 	}
-	v := reflect.ValueOf(val)
-	if v.Type().AssignableTo(target) {
-		return v
+	if reflect.TypeOf(val).AssignableTo(target) {
+		return reflect.ValueOf(val), true
 	}
-	if v.Type().ConvertibleTo(target) {
-		return v.Convert(target)
+	out := reflect.New(target)
+	coerced := coerceValues(val)
+	if pooled {
+		return out.Elem(), convertPooled(coerced, out.Interface()) == nil
 	}
-	if isNumericKind(v.Kind()) && isNumericKind(target.Kind()) {
-		return v.Convert(target)
+	data, err := msgpack.Marshal(coerced)
+	if err != nil {
+		return reflect.Value{}, false
 	}
-	if v.Kind() == reflect.Slice && target.Kind() == reflect.Slice {
-		result := reflect.MakeSlice(target, v.Len(), v.Len())
-		for i := range v.Len() {
-			result.Index(i).Set(legacyCoerceValue(v.Index(i).Interface(), target.Elem(), pooled))
+	return out.Elem(), msgpack.Unmarshal(data, out.Interface()) == nil
+}
+
+// what msgpack gives once every number fits its field the way a Go conversion makes it fit
+func referenceCoerce(val, gate any, target reflect.Type) (reflect.Value, bool) {
+	if val != nil && !reflect.TypeOf(val).AssignableTo(target) && assignGeneric(reflect.New(target).Elem(), gate) {
+		val = convertedNumbers(val, target)
+	}
+	return roundTripCoerce(val, target, false)
+}
+
+func convertedNumbers(val any, t reflect.Type) any {
+	switch t.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		switch f := val.(type) {
+		case float64:
+			return int64(math.Trunc(f))
+		case float32:
+			return int64(math.Trunc(float64(f)))
 		}
-		return result
-	}
-	roundTrip := func(dst any) error {
-		coerced := coerceValues(val)
-		if pooled {
-			return convertPooled(coerced, dst)
+	case reflect.Float32:
+		if f, ok := val.(float64); ok {
+			return float32(f)
 		}
-		data, err := msgpack.Marshal(coerced)
-		if err != nil {
-			return err
+	case reflect.Pointer:
+		return convertedNumbers(val, t.Elem())
+	case reflect.Slice, reflect.Array:
+		if items, ok := val.([]any); ok {
+			for i, item := range items {
+				items[i] = convertedNumbers(item, t.Elem())
+			}
 		}
-		return Decode(data, dst)
-	}
-	if v.Kind() == reflect.Map && target.Kind() == reflect.Struct {
-		newVal := reflect.New(target)
-		if roundTrip(newVal.Interface()) == nil {
-			return newVal.Elem()
+	case reflect.Map:
+		if m, ok := val.(map[string]any); ok {
+			for key, item := range m {
+				m[key] = convertedNumbers(item, t.Elem())
+			}
+		}
+	case reflect.Struct:
+		if m, ok := val.(map[string]any); ok {
+			fields := assignInfoFor(t).fields
+			for key, item := range m {
+				if f, ok := fields[key]; ok {
+					m[key] = convertedNumbers(item, t.FieldByIndex(f.index).Type)
+				}
+			}
 		}
 	}
-	if v.Kind() == reflect.Map && target.Kind() == reflect.Pointer && target.Elem().Kind() == reflect.Struct {
-		newVal := reflect.New(target.Elem())
-		if roundTrip(newVal.Interface()) == nil {
-			return newVal
-		}
-	}
-	return reflect.Zero(target)
+	return val
 }
 
 func decodeArg(t testing.TB, wire []byte) any {
@@ -404,13 +425,25 @@ func encodeArg(t testing.TB, arg any) []byte {
 	return wire
 }
 
-func coerceOrPanic(fn func() reflect.Value) (result any, panicked string) {
+func coerceResult(fn func() (reflect.Value, bool)) (result any) {
+	// msgpack panics decoding nil into a time.Time field, both sides have to panic alike
 	defer func() {
 		if r := recover(); r != nil {
-			panicked = fmt.Sprint(r)
+			result = fmt.Sprint("panic: ", r)
 		}
 	}()
-	return fn().Interface(), ""
+	v, ok := fn()
+	if !ok {
+		return "no value"
+	}
+	return v.Interface()
+}
+
+func coerced(val any, target reflect.Type) func() (reflect.Value, bool) {
+	return func() (reflect.Value, bool) {
+		v, err := coerceValue(val, target)
+		return v, err == nil
+	}
 }
 
 func checkCoerceParity(t testing.TB, target reflect.Type, wire []byte) {
@@ -424,12 +457,10 @@ func checkCoerceParity(t testing.TB, target reflect.Type, wire []byte) {
 		}
 		return
 	}
+	gate := decodeArg(t, bytes.Clone(wire))
 
-	got, gotPanic := coerceOrPanic(func() reflect.Value { return coerceValue(argNew, target) })
-	want, wantPanic := coerceOrPanic(func() reflect.Value { return legacyCoerceValue(argRef, target, false) })
-	if gotPanic != wantPanic {
-		t.Fatalf("%v: panic %q, reference panic %q", target, gotPanic, wantPanic)
-	}
+	got := coerceResult(coerced(argNew, target))
+	want := coerceResult(func() (reflect.Value, bool) { return referenceCoerce(argRef, gate, target) })
 	// a struct field must never view the frame
 	if k := target.Kind(); k == reflect.Struct || k == reflect.Pointer {
 		for i := range wireNew {
@@ -446,9 +477,8 @@ func checkCoerceParity(t testing.TB, target reflect.Type, wire []byte) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		gotRaw, rawPanic := coerceOrPanic(func() reflect.Value { return coerceValue(raw, target) })
-		if rawPanic != wantPanic || !reflect.DeepEqual(gotRaw, want) {
-			t.Fatalf("%v: mismatch without normalizing\n got  %#v (panic %q)\n want %#v", target, gotRaw, rawPanic, want)
+		if gotRaw := coerceResult(coerced(raw, target)); !reflect.DeepEqual(gotRaw, want) {
+			t.Fatalf("%v: mismatch without normalizing\n got  %#v\n want %#v", target, gotRaw, want)
 		}
 	}
 }
@@ -600,8 +630,6 @@ func TestAssignGenericFallsBackWhereMsgpackDiffers(t *testing.T) {
 		target reflect.Type
 		arg    any
 	}{
-		{reflect.TypeFor[asgNumbers](), map[string]any{"i": 2.5}},
-		{reflect.TypeFor[asgNumbers](), map[string]any{"f32": 0.75}},
 		{reflect.TypeFor[asgNumbers](), map[string]any{"any": time.Unix(1, 0)}},
 		{reflect.TypeFor[asgInline](), map[string]any{"AsgFrame": map[string]any{}}},
 		{reflect.TypeFor[asgAlias](), map[string]any{}},
@@ -630,8 +658,8 @@ func TestCoerceStructAllocatesLessThanRoundTrip(t *testing.T) {
 			continue
 		}
 		arg := coerceValues(decodeArg(t, fx.wire))
-		current := testing.AllocsPerRun(20, func() { coerceValue(arg, fx.target) })
-		reference := testing.AllocsPerRun(20, func() { legacyCoerceValue(arg, fx.target, false) })
+		current := testing.AllocsPerRun(20, func() { _, _ = coerceValue(arg, fx.target) })
+		reference := testing.AllocsPerRun(20, func() { roundTripCoerce(arg, fx.target, false) })
 		if current > reference*3/4 {
 			t.Errorf("%s: %.0f allocs, round trip %.0f", fx.name, current, reference)
 		}
@@ -742,19 +770,19 @@ func BenchmarkCoerceValue(b *testing.B) {
 		b.Run("fixture="+fx.name+"/impl=roundtrip", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				legacyCoerceValue(arg, fx.target, false)
+				roundTripCoerce(arg, fx.target, false)
 			}
 		})
 		b.Run("fixture="+fx.name+"/impl=pooled", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				legacyCoerceValue(arg, fx.target, true)
+				roundTripCoerce(arg, fx.target, true)
 			}
 		})
 		b.Run("fixture="+fx.name+"/impl=assign", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				coerceValue(arg, fx.target)
+				_, _ = coerceValue(arg, fx.target)
 			}
 		})
 	}
@@ -1093,7 +1121,7 @@ func TestCallHandlerAssignsStructsWithoutTheCoerceRound(t *testing.T) {
 			}
 			fn := reflect.MakeFunc(reflect.FuncOf([]reflect.Type{fx.target}, nil, false), func([]reflect.Value) []reflect.Value { return nil })
 			now := testing.AllocsPerRun(10, func() { _, _ = callHandler(context.Background(), fn, msg.Params) })
-			coerced := testing.AllocsPerRun(10, func() { convertToStruct(coerceValues(arg), target) })
+			coerced := testing.AllocsPerRun(10, func() { _, _ = coerceValue(coerceValues(arg), target) })
 			if now >= coerced {
 				t.Errorf("callHandler %v allocations, coerceValues plus assign %v", now, coerced)
 			}

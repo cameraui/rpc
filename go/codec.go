@@ -2,7 +2,6 @@ package rpc
 
 import (
 	"bytes"
-	"math"
 	"reflect"
 	"strings"
 	"sync"
@@ -135,16 +134,14 @@ func isTypeMismatch(err error) bool {
 func coerceValues(v any) any {
 	switch val := v.(type) {
 	case float64:
-		if val == math.Trunc(val) && !math.IsInf(val, 0) && !math.IsNaN(val) &&
-			val >= math.MinInt64 && val <= math.MaxInt64 {
-			return int64(val)
+		if n, ok := integralFloat64(val); ok {
+			return n
 		}
 		// v, not val: boxing val again allocates for every float in the tree
 		return v
 	case float32:
-		f := float64(val)
-		if f == math.Trunc(f) && !math.IsInf(f, 0) && !math.IsNaN(f) {
-			return int64(f)
+		if n, ok := integralFloat32(val); ok {
+			return n
 		}
 		return v
 	case *msgpackrUndefined:

@@ -2,7 +2,9 @@ package rpc
 
 import (
 	"errors"
+	"math"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -18,35 +20,70 @@ func TestCoerceValueNumeric(t *testing.T) {
 		{"float64 to int", float64(7), reflect.TypeFor[int](), 7},
 		{"float64 to float32", float64(1.5), reflect.TypeFor[float32](), float32(1.5)},
 		{"int64 to uint", int64(9), reflect.TypeFor[uint](), uint(9)},
+		{"fraction to int64", 1796941381304687.5, reflect.TypeFor[int64](), int64(1796941381304687)},
+		{"negative fraction to int", -2.5, reflect.TypeFor[int](), -2},
+		{"bytes to string", []byte("ab"), reflect.TypeFor[string](), "ab"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := coerceValue(tt.val, tt.target).Interface()
-			if got != tt.want {
+			v, err := coerceValue(tt.val, tt.target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := v.Interface(); got != tt.want {
 				t.Errorf("coerceValue = %v (%T), want %v (%T)", got, got, tt.want, tt.want)
 			}
 		})
 	}
 }
 
+func TestCoerceValueRejectsWhatDoesNotFit(t *testing.T) {
+	tests := []struct {
+		name   string
+		val    any
+		target reflect.Type
+	}{
+		{"number to string", int64(65), reflect.TypeFor[string]()},
+		{"string to int", "1", reflect.TypeFor[int]()},
+		{"number to bool", int64(1), reflect.TypeFor[bool]()},
+		{"NaN to int", math.NaN(), reflect.TypeFor[int64]()},
+		{"infinity to int", math.Inf(1), reflect.TypeFor[int64]()},
+		{"overflow to int", 1e300, reflect.TypeFor[int64]()},
+		{"number in a string slice", []any{"a", int64(65)}, reflect.TypeFor[[]string]()},
+		{"string in a struct", map[string]any{"x": "3"}, reflect.TypeFor[struct {
+			X int `msgpack:"x"`
+		}]()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if v, err := coerceValue(tt.val, tt.target); err == nil {
+				t.Errorf("coerceValue = %#v, want an error", v.Interface())
+			}
+		})
+	}
+}
+
 func TestCoerceValueNil(t *testing.T) {
-	got := coerceValue(nil, reflect.TypeFor[string]())
-	if got.Interface() != "" {
-		t.Errorf("coerceValue(nil) = %v, want zero string", got.Interface())
+	got, err := coerceValue(nil, reflect.TypeFor[string]())
+	if err != nil || got.Interface() != "" {
+		t.Errorf("coerceValue(nil) = %v, %v, want zero string", got, err)
 	}
 }
 
 func TestCoerceValueDirectAssign(t *testing.T) {
-	got := coerceValue("hello", reflect.TypeFor[string]())
-	if got.Interface() != "hello" {
-		t.Errorf("coerceValue = %v, want hello", got.Interface())
+	got, err := coerceValue("hello", reflect.TypeFor[string]())
+	if err != nil || got.Interface() != "hello" {
+		t.Errorf("coerceValue = %v, %v, want hello", got, err)
 	}
 }
 
 func TestCoerceValueSliceOfFloats(t *testing.T) {
 	in := []any{int64(1), int64(2), int64(3)}
-	got := coerceValue(in, reflect.TypeFor[[]float64]())
+	got, err := coerceValue(in, reflect.TypeFor[[]float64]())
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, ok := got.Interface().([]float64)
 	if !ok {
 		t.Fatalf("type = %T, want []float64", got.Interface())
@@ -62,7 +99,10 @@ func TestCoerceValueMapToStruct(t *testing.T) {
 		Y int `msgpack:"y"`
 	}
 	in := map[string]any{"x": int64(3), "y": int64(4)}
-	got := coerceValue(in, reflect.TypeFor[point]())
+	got, err := coerceValue(in, reflect.TypeFor[point]())
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, ok := got.Interface().(point)
 	if !ok {
 		t.Fatalf("type = %T, want point", got.Interface())
@@ -72,21 +112,54 @@ func TestCoerceValueMapToStruct(t *testing.T) {
 	}
 }
 
-func TestIsNumericKind(t *testing.T) {
-	numeric := []reflect.Kind{
-		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-		reflect.Float32, reflect.Float64,
+func TestCoerceValueTruncatesFractionsInFields(t *testing.T) {
+	type slice struct {
+		Day     string `msgpack:"day"`
+		StartUs int64  `msgpack:"startUs"`
+		EndUs   int64  `msgpack:"endUs"`
 	}
-	for _, k := range numeric {
-		if !isNumericKind(k) {
-			t.Errorf("isNumericKind(%v) = false, want true", k)
-		}
+	type request struct {
+		Cameras []string `msgpack:"cameras"`
+		Slices  []slice  `msgpack:"slices"`
+		Scale   float32  `msgpack:"scale"`
 	}
-	for _, k := range []reflect.Kind{reflect.String, reflect.Bool, reflect.Slice, reflect.Map, reflect.Struct} {
-		if isNumericKind(k) {
-			t.Errorf("isNumericKind(%v) = true, want false", k)
-		}
+	in := map[string]any{
+		"cameras": []any{"cam"},
+		"slices":  []any{map[string]any{"day": "2026-12-10", "startUs": 1796941381304687.5, "endUs": float64(1796941441000000)}},
+		"scale":   0.75,
+	}
+	got, err := coerceValue(in, reflect.TypeFor[request]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := request{Cameras: []string{"cam"}, Slices: []slice{{Day: "2026-12-10", StartUs: 1796941381304687, EndUs: 1796941441000000}}, Scale: 0.75}
+	if !reflect.DeepEqual(got.Interface(), want) {
+		t.Errorf("got %+v, want %+v", got.Interface(), want)
+	}
+}
+
+func TestCallHandlerRejectsAnArgumentThatDoesNotFit(t *testing.T) {
+	type query struct {
+		From int64 `msgpack:"from"`
+	}
+	called := false
+	fn := reflect.ValueOf(func(q query) { called = true })
+	_, err := callHandler(t.Context(), fn, []any{map[string]any{"from": "yesterday"}})
+	var rpcErr *RPCException
+	if !errors.As(err, &rpcErr) || rpcErr.Code != ErrCodeInvalidParams || !strings.Contains(rpcErr.Msg, "argument 1") {
+		t.Fatalf("err = %v, want INVALID_PARAMS for argument 1", err)
+	}
+	if called {
+		t.Error("the handler ran with an empty query")
+	}
+}
+
+func TestDispatchCallbackSkipsValuesThatDoNotFit(t *testing.T) {
+	calls := 0
+	dispatchCallback(func(n int64) { calls++ }, []any{"x"})
+	dispatchCallback(func(n int64) { calls++ }, []any{2.5})
+	if calls != 1 {
+		t.Errorf("callback ran %d times, want once", calls)
 	}
 }
 

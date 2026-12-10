@@ -129,12 +129,11 @@ func handlePullCallbackRequestGo(
 		callArgs[0] = reflect.ValueOf(ctx)
 	}
 	for i := first; i < numIn-1; i++ {
-		paramType := fnType.In(i)
-		if a := i - first; a < len(args) {
-			callArgs[i] = coerceValue(args[a], paramType)
-		} else {
-			callArgs[i] = reflect.Zero(paramType)
+		arg, err := callArg(args, i-first, fnType.In(i))
+		if err != nil {
+			return nil, err
 		}
+		callArgs[i] = arg
 	}
 	callArgs[numIn-1] = invokerValue
 

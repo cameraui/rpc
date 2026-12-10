@@ -74,7 +74,6 @@ func assignGeneric(dst reflect.Value, src any) bool {
 		}
 		dst.SetUint(uint64(n))
 	case reflect.Float32:
-		// msgpack reads a float32 only from a float32 or an integer
 		var f float32
 		switch x := src.(type) {
 		case float32:
@@ -82,8 +81,14 @@ func assignGeneric(dst reflect.Value, src any) bool {
 			if n, ok := integralFloat32(x); ok {
 				f = float32(n)
 			}
+		case float64:
+			// JS sends every fraction as a float64
+			f = float32(x)
+			if n, ok := integralFloat64(x); ok {
+				f = float32(n)
+			}
 		default:
-			n, ok := coercedInt(src)
+			n, ok := wireInt(src)
 			if !ok {
 				return false
 			}
@@ -476,11 +481,12 @@ func wireInt(v any) (int64, bool) {
 }
 
 func coercedInt(v any) (int64, bool) {
+	// a fraction is dropped as in a Go conversion, NaN, infinity and overflow fail
 	switch f := v.(type) {
 	case float64:
-		return integralFloat64(f)
+		return integralFloat64(math.Trunc(f))
 	case float32:
-		return integralFloat32(f)
+		return integralFloat32(float32(math.Trunc(float64(f))))
 	}
 	return wireInt(v)
 }
@@ -510,11 +516,7 @@ func integralFloat64(f float64) (int64, bool) {
 }
 
 func integralFloat32(f32 float32) (int64, bool) {
-	f := float64(f32)
-	if f == math.Trunc(f) && !math.IsInf(f, 0) && !math.IsNaN(f) {
-		return int64(f), true
-	}
-	return 0, false
+	return integralFloat64(float64(f32))
 }
 
 func wireFloat64(v any) (float64, bool) {

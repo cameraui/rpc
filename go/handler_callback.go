@@ -79,11 +79,11 @@ func handleCallbackRequestGo(parent context.Context, fn reflect.Value, args []an
 		case i == callbackParamIdx:
 			callArgs[i] = wrapperFunc
 		default:
-			if argIdx < len(args) {
-				callArgs[i] = coerceValue(args[argIdx], fnType.In(i))
-			} else {
-				callArgs[i] = reflect.Zero(fnType.In(i))
+			arg, err := callArg(args, argIdx, fnType.In(i))
+			if err != nil {
+				return nil, err
 			}
+			callArgs[i] = arg
 			argIdx++
 		}
 	}

@@ -532,7 +532,11 @@ func extractMethodsRecursive(handler any, prefix string, methods map[string]refl
 				}
 				fieldType := field.Type
 				methods[setterName] = reflect.ValueOf(func(val any) error {
-					fieldVal.Set(coerceValue(val, fieldType))
+					v, err := callArg([]any{val}, 0, fieldType)
+					if err != nil {
+						return err
+					}
+					fieldVal.Set(v)
 					return nil
 				})
 			}
@@ -636,35 +640,37 @@ func callHandler(ctx context.Context, fn reflect.Value, params any) (any, error)
 		}
 	}
 
-	callArgs := make([]reflect.Value, numIn)
+	fixed := numIn
+	if fnType.IsVariadic() {
+		fixed--
+	}
+	callArgs := make([]reflect.Value, fixed, numIn)
 	if first == 1 {
 		callArgs[0] = reflect.ValueOf(ctx)
 	}
-	for i := first; i < numIn; i++ {
-		paramType := fnType.In(i)
-		if a := i - first; a < len(args) {
-			callArgs[i] = coerceValue(args[a], paramType)
-		} else {
-			callArgs[i] = reflect.Zero(paramType)
+	for i := first; i < fixed; i++ {
+		arg, err := callArg(args, i-first, fnType.In(i))
+		if err != nil {
+			return nil, err
 		}
+		callArgs[i] = arg
+	}
+	if !fnType.IsVariadic() {
+		return processResults(fn.Call(callArgs))
 	}
 
-	if fnType.IsVariadic() && len(args) > numIn-1-first {
-		callArgs = callArgs[:numIn-1]
-		for i := numIn - 1 - first; i < len(args); i++ {
-			elemType := fnType.In(numIn - 1).Elem()
-			callArgs = append(callArgs, coerceValue(args[i], elemType))
+	variadic := fnType.In(numIn - 1)
+	if len(args) <= fixed-first {
+		return processResults(fn.CallSlice(append(callArgs, reflect.Zero(variadic))))
+	}
+	for i := fixed - first; i < len(args); i++ {
+		arg, err := callArg(args, i, variadic.Elem())
+		if err != nil {
+			return nil, err
 		}
-		results := fn.Call(callArgs)
-		return processResults(results)
+		callArgs = append(callArgs, arg)
 	}
-
-	// no variadic args: callArgs already ends with the (empty) slice
-	if fnType.IsVariadic() {
-		return processResults(fn.CallSlice(callArgs))
-	}
-	results := fn.Call(callArgs)
-	return processResults(results)
+	return processResults(fn.Call(callArgs))
 }
 
 func paramTypeOf(fnType reflect.Type, i int) reflect.Type {
@@ -725,105 +731,34 @@ func processResults(results []reflect.Value) (any, error) {
 	}
 }
 
-func coerceValue(val any, target reflect.Type) reflect.Value {
+func coerceValue(val any, target reflect.Type) (reflect.Value, error) {
 	if val == nil {
-		return reflect.Zero(target)
+		return reflect.Zero(target), nil
 	}
-
-	v := reflect.ValueOf(val)
-
-	if v.Type().AssignableTo(target) {
-		return v
+	if v := reflect.ValueOf(val); v.Type().AssignableTo(target) {
+		return v, nil
 	}
-
-	if v.Type().ConvertibleTo(target) {
-		return v.Convert(target)
+	out := reflect.New(target)
+	if assignGeneric(out.Elem(), val) {
+		return out.Elem(), nil
 	}
-
-	if isNumericKind(v.Kind()) && isNumericKind(target.Kind()) {
-		return v.Convert(target)
+	// a failed assign leaves out half written, the round trip starts from a fresh one
+	out = reflect.New(target)
+	if err := convertPooled(coerceValues(val), out.Interface()); err != nil {
+		return reflect.Value{}, fmt.Errorf("cannot use %T as %s: %w", val, target, err)
 	}
-
-	if v.Kind() == reflect.Slice && target.Kind() == reflect.Slice {
-		if items, ok := val.([]any); ok {
-			switch target {
-			case float64SliceType:
-				return reflect.ValueOf(coerceFloat64s(items))
-			case stringSliceType:
-				return reflect.ValueOf(coerceStrings(items))
-			}
-		}
-		result := reflect.MakeSlice(target, v.Len(), v.Len())
-		for i := range v.Len() {
-			elem := coerceValue(v.Index(i).Interface(), target.Elem())
-			result.Index(i).Set(elem)
-		}
-		return result
-	}
-
-	if (v.Kind() == reflect.Map || v.Kind() == reflect.Interface) && target.Kind() == reflect.Struct {
-		if newVal, ok := convertToStruct(val, target); ok {
-			return newVal.Elem()
-		}
-	}
-
-	if (v.Kind() == reflect.Map || v.Kind() == reflect.Interface) && target.Kind() == reflect.Pointer && target.Elem().Kind() == reflect.Struct {
-		if newVal, ok := convertToStruct(val, target.Elem()); ok {
-			return newVal
-		}
-	}
-
-	return reflect.Zero(target)
+	return out.Elem(), nil
 }
 
-func convertToStruct(val any, t reflect.Type) (reflect.Value, bool) {
-	newVal := reflect.New(t)
-	if assignGeneric(newVal.Elem(), val) {
-		return newVal, true
+func callArg(args []any, i int, target reflect.Type) (reflect.Value, error) {
+	if i >= len(args) {
+		return reflect.Zero(target), nil
 	}
-	// a failed assign leaves newVal half written, the round trip starts from a fresh one
-	newVal = reflect.New(t)
-	if err := convertPooled(coerceValues(val), newVal.Interface()); err != nil {
-		return reflect.Value{}, false
+	v, err := coerceValue(args[i], target)
+	if err != nil {
+		return reflect.Value{}, NewRPCException(ErrCodeInvalidParams, fmt.Sprintf("argument %d: %v", i+1, err))
 	}
-	return newVal, true
-}
-
-func coerceFloat64s(items []any) []float64 {
-	out := make([]float64, len(items))
-	for i, item := range items {
-		switch f := item.(type) {
-		case float64:
-			out[i] = f
-		case int64:
-			out[i] = float64(f)
-		default:
-			out[i] = coerceValue(item, float64Type).Float()
-		}
-	}
-	return out
-}
-
-func coerceStrings(items []any) []string {
-	out := make([]string, len(items))
-	for i, item := range items {
-		if s, ok := item.(string); ok {
-			out[i] = s
-		} else {
-			out[i] = coerceValue(item, stringType).String()
-		}
-	}
-	return out
-}
-
-func isNumericKind(k reflect.Kind) bool {
-	switch k {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-		reflect.Float32, reflect.Float64:
-		return true
-	}
-	return false
+	return v, nil
 }
 
 func isStreamRequest(params any) bool {
