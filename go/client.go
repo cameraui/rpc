@@ -622,19 +622,25 @@ func (c *Client) entryHandler(entry *subscriptionEntry) nats.MsgHandler {
 		}
 		return laneOf(subject)
 	}
-	deliver := func(subject string, data []byte, viewer bool) {
-		if routed != nil {
-			routed(subject, data, viewer)
-		} else {
+	deliver := func(subject string, data []byte, viewer bool, connID string) {
+		if routed == nil {
 			handler(data)
+			return
 		}
+		// a proxy without the connection header predates the check
+		if viewer && connID != "" && !boundToConnection(data, connID) {
+			return
+		}
+		routed(subject, data, viewer)
 	}
 	return func(msg *nats.Msg) {
 		chunkType := ""
 		viewer := false
+		connID := ""
 		if msg.Header != nil {
 			chunkType = msg.Header.Get("x-chunked-transfer")
 			viewer = slices.Contains(msg.Header.Values(CallerRoleHeader), viewerRole)
+			connID = msg.Header.Get(CallerConnHeader)
 		}
 
 		switch chunkType {
@@ -646,7 +652,7 @@ func (c *Client) entryHandler(entry *subscriptionEntry) nats.MsgHandler {
 			subject := msg.Subject
 			scope.loadLane(lane(subject), c.Options.MaxTransferSize, c.chunkBudget).StartReceiving(
 				hdr.TransferID, hdr.TotalChunks,
-				func(data []byte) { deliver(subject, data, viewer) },
+				func(data []byte) { deliver(subject, data, viewer, connID) },
 				func(err error) {},
 				hdr.TotalSize, hdr.ChunkSize,
 			)
@@ -665,7 +671,7 @@ func (c *Client) entryHandler(entry *subscriptionEntry) nats.MsgHandler {
 			cm.ProcessChunk(chunk)
 
 		default:
-			deliver(msg.Subject, msg.Data, viewer)
+			deliver(msg.Subject, msg.Data, viewer, connID)
 		}
 	}
 }

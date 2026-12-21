@@ -57,6 +57,7 @@ from .errors import (
 )
 from .executor import get_executor
 from .handler import (
+    REFUSED_CALL,
     as_caller,
     format_error_dict,
     from_viewer,
@@ -1315,9 +1316,11 @@ class RPCClient(RPCClientProtocol):
                         return
 
                     def on_complete(assembled_data: Any) -> None:
-                        assembled_queue.append(
+                        marked = (
                             mark_viewer_call(assembled_data, msg.headers) if marks_caller else assembled_data
                         )
+                        if marked is not REFUSED_CALL:
+                            assembled_queue.append(marked)
 
                     def on_error(error: Exception) -> None:
                         print(f"Error assembling chunks for {pattern}: {error}")
@@ -1358,6 +1361,8 @@ class RPCClient(RPCClientProtocol):
                     data = decode_message(msg.data)
                     if marks_caller:
                         data = mark_viewer_call(data, msg.headers)
+                        if data is REFUSED_CALL:
+                            return
                     if with_arrival:
                         await cast(Any, handler)(data, getattr(msg, "arrived", None))
                     elif handler_is_async:
@@ -1467,13 +1472,22 @@ class RPCClient(RPCClientProtocol):
                 manager = methods[method] = self._new_chunking_manager()
             return manager
 
+        def deliver_assembled(
+            subject: str, assembled: Any, headers: Mapping[str, str] | None, size: Any
+        ) -> None:
+            marked = mark_viewer_call(assembled, headers) if marks_caller else assembled
+            if marked is not REFUSED_CALL:
+                deliver(subject, marked, True, size if isinstance(size, int) else 0)
+
         def on_message(msg: Msg) -> None:
             subject = msg.subject
             headers = msg.headers
             chunk_type = headers.get("x-chunked-transfer") if headers else None
             if not headers or chunk_type not in ("header", "chunk"):
                 if marks_caller and from_viewer(headers):
-                    deliver(subject, mark_viewer_call(decode_message(msg.data), headers), True, len(msg.data))
+                    marked = mark_viewer_call(decode_message(msg.data), headers)
+                    if marked is not REFUSED_CALL:
+                        deliver(subject, marked, True, len(msg.data))
                     return
                 deliver(subject, msg.data, False, len(msg.data))
                 return
@@ -1490,12 +1504,7 @@ class RPCClient(RPCClientProtocol):
                 manager.start_receiving(
                     chunk_id,
                     header.get("totalChunks"),
-                    lambda assembled: deliver(
-                        subject,
-                        mark_viewer_call(assembled, headers) if marks_caller else assembled,
-                        True,
-                        size if isinstance(size, int) else 0,
-                    ),
+                    lambda assembled: deliver_assembled(subject, assembled, headers, size),
                     lambda error: print(f"Error assembling chunks for {subject}: {error}"),
                     size,
                     header.get("chunkSize"),

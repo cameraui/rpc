@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from test_drain import DrainNC, answers, make_client, until
 
-from camera_ui_rpc import CALLER_ROLE_HEADER, caller_is_viewer
+from camera_ui_rpc import CALLER_CONN_HEADER, CALLER_ROLE_HEADER, caller_is_viewer
 from camera_ui_rpc.codec import decode, encode
 
 VIEWER = (CALLER_ROLE_HEADER, "viewer")
@@ -149,3 +149,85 @@ def test_a_handler_registered_during_a_viewer_call_tells_the_next_caller_apart()
 
 def test_outside_a_handler_there_is_no_viewer() -> None:
     assert caller_is_viewer() is False
+
+
+async def pull_viewer() -> AsyncIterator[int]:
+    yield 1
+
+
+async def watch_viewer(_callback: Any) -> None:
+    return None
+
+
+ON_C1 = header_block(VIEWER, (CALLER_CONN_HEADER, "c1"))
+
+
+def served(request: dict[str, Any], headers: bytes = ON_C1) -> list[str]:
+    async def run() -> list[str]:
+        client, nc = make_client()
+        handlers = {"viewer": viewer, "pull": pull_viewer, "watch": watch_viewer}
+        await client.register_handler("who", handlers, namespace_subscription=True)
+        await send(nc, f"rpc.who.{request.pop('method')}", encode({**request, "method": "call"}), headers)
+        await asyncio.sleep(0.05)
+        return [p["subject"] for p in nc.published]
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("request_", "reply"),
+    [
+        ({"id": "c1.1", "method": "viewer", "params": []}, "rpc.reply.c1.1"),
+        (
+            {
+                "id": "c1.2",
+                "method": "pull",
+                "params": [{"__pullIterator": True, "__iteratorId": "c1.2", "args": []}],
+            },
+            "rpc.reply.c1.2",
+        ),
+        (
+            {
+                "id": "c1.3",
+                "method": "watch",
+                "params": {"__callback": True, "__callbackSubject": "rpc.cb.c1.3", "args": []},
+            },
+            "rpc.reply.c1.3",
+        ),
+    ],
+    ids=["call", "pull", "callback"],
+)
+def test_a_viewer_call_is_answered_under_its_own_connection(request_: dict[str, Any], reply: str) -> None:
+    assert reply in served(request_)
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        {"id": "c2.1", "method": "viewer", "params": []},
+        {"id": "c1.>", "method": "viewer", "params": []},
+        {"id": "c2.1", "method": "missing", "params": []},
+        {
+            "id": "c1.2",
+            "method": "pull",
+            "params": [{"__pullIterator": True, "__iteratorId": "c2.2", "args": []}],
+        },
+        {
+            "id": "c1.3",
+            "method": "watch",
+            "params": {"__callback": True, "__callbackSubject": "rpc.cb.c2.3", "args": []},
+        },
+        {
+            "id": "c1.4",
+            "method": "viewer",
+            "params": {"__stream": True, "__streamSubject": "stream.x.c1.4", "args": []},
+        },
+    ],
+    ids=["foreign id", "wildcard id", "unknown method", "foreign iterator", "foreign callback", "stream"],
+)
+def test_a_viewer_call_bound_to_another_connection_is_dropped(request_: dict[str, Any]) -> None:
+    assert served(request_) == []
+
+
+def test_a_viewer_call_from_a_proxy_without_the_connection_is_served() -> None:
+    assert "rpc.reply.c2.1" in served({"id": "c2.1", "method": "viewer", "params": []}, header_block(VIEWER))

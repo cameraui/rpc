@@ -3,7 +3,7 @@ import { ERROR_CODES } from './types.js';
 
 import type { MsgHdrs } from '@nats-io/nats-core';
 import type { RPCClient } from './client.js';
-import type { CallbackInvocation, CallbackMessage, OrphanProbeOptions, PullIteratorRequest, PullIteratorResponse, RPCError, StreamMessage } from './types.js';
+import type { CallbackInvocation, CallbackMessage, OrphanProbeOptions, PullIteratorRequest, PullIteratorResponse, RPCError, RPCMessage, StreamMessage } from './types.js';
 
 const STREAM_SUBJECT_PREFIX = 'stream.';
 const CALLBACK_SUBJECT_PREFIX = 'rpc.cb.';
@@ -27,6 +27,7 @@ interface AsyncStore<T> {
 }
 
 export const CALLER_ROLE_HEADER = 'Cui-Role';
+export const CALLER_CONN_HEADER = 'Cui-Conn';
 
 const VIEWER_ROLE = 'viewer';
 const VIEWER_CALL = Symbol('viewerCall');
@@ -51,10 +52,35 @@ export function callerIsViewer(): boolean {
   return callerStore ? callerStore.getStore() === true : syncViewer;
 }
 
-export function markViewerCall(data: unknown, headers: MsgHdrs | undefined): void {
-  if (data && typeof data === 'object' && headers?.values(CALLER_ROLE_HEADER).includes(VIEWER_ROLE)) {
-    (data as Record<symbol, boolean>)[VIEWER_CALL] = true;
-  }
+export function admitCall(data: unknown, headers: MsgHdrs | undefined): boolean {
+  if (!data || typeof data !== 'object' || !headers?.values(CALLER_ROLE_HEADER).includes(VIEWER_ROLE)) return true;
+  (data as Record<symbol, boolean>)[VIEWER_CALL] = true;
+  const connId = headers.get(CALLER_CONN_HEADER);
+  // a proxy without the header predates the check
+  return !connId || boundToConnection(data as RPCMessage, connId);
+}
+
+// the responder answers on subjects built from these fields, with its own credentials
+function boundToConnection(msg: RPCMessage, connId: string): boolean {
+  const own = `${connId}.`;
+  if (msg.id !== undefined && !ownSubject(msg.id, own)) return false;
+  const kind = sessionKind(msg.params);
+  if (!kind) return true;
+  // a viewer may not subscribe to stream subjects, a stream from one could only feed someone else's
+  if (kind === 'stream') return false;
+  const setup = sessionSetup(kind, msg.params);
+  if (setup.__iteratorId !== undefined && !ownSubject(setup.__iteratorId, own)) return false;
+  if (setup.__callbackSubject === undefined) return true;
+  return ownSubject(setup.__callbackSubject, `${CALLBACK_SUBJECT_PREFIX}${own}`) || ownSubject(setup.__callbackSubject, `${PULL_CALLBACK_SUBJECT_PREFIX}${own}`);
+}
+
+function ownSubject(value: unknown, prefix: string): boolean {
+  return typeof value === 'string' && value.length > prefix.length && value.startsWith(prefix) && !/[\s*>]/.test(value);
+}
+
+function sessionSetup(kind: Exclude<SessionKind, 'stream'>, params: any): any {
+  if (kind === 'callback') return Array.isArray(params) && params[0]?.__callback ? params[0] : params;
+  return params?.__pullIterator || params?.__pullCallback ? params : params[0];
 }
 
 export function isViewerCall(msg: object): boolean {
@@ -309,12 +335,11 @@ export async function openSession(
   owner?: SessionOwner,
   probe?: ProbeSettings,
 ): Promise<{ iteratorId: string } | { ok: true }> {
+  const setup = sessionSetup(kind, params);
   if (kind === 'callback') {
-    const setup = Array.isArray(params) && params[0]?.__callback ? params[0] : params;
     await handleCallbackRequest(handler, setup.args ?? [], setup.__callbackSubject, requestId, client, owner, probe);
     return { ok: true };
   }
-  const setup = params?.__pullIterator || params?.__pullCallback ? params : params[0];
   const iteratorId: string = setup.__iteratorId ?? requestId;
   if (kind === 'pull') {
     await handlePullIteratorRequest(handler, setup.args ?? [], iteratorId, client, owner, probe);

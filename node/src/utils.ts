@@ -222,12 +222,10 @@ export function createServiceProxy<T extends object>(client: RPCClient, selected
   }) as Promisify<T>;
 }
 
-// 5-char random prefix per process plus a 4-char counter: the collision odds of 9 random chars, no Math.random() per call
+// 5-char random prefix per process plus a 4-char counter: the collision odds of 9 random chars, no random draw per call
 const ID_COUNTER_SPACE = 36 ** 4;
-const idPrefix = Math.floor(Math.random() * 36 ** 5)
-  .toString(36)
-  .padStart(5, '0');
-let idCounter = Math.floor(Math.random() * ID_COUNTER_SPACE);
+const idPrefix = (randomBits48() % 36 ** 5).toString(36).padStart(5, '0');
+let idCounter = randomBits48() % ID_COUNTER_SPACE;
 
 export function generateId(replyPrefix?: string): string {
   idCounter = (idCounter + 1) % ID_COUNTER_SPACE;
@@ -236,16 +234,15 @@ export function generateId(replyPrefix?: string): string {
 }
 
 export function generateReplyPrefix(): string {
-  let value: number;
+  return randomBits48().toString(36).padStart(10, '0');
+}
+
+function randomBits48(): number {
   const cryptoObj = (globalThis as { crypto?: Crypto }).crypto;
-  if (cryptoObj?.getRandomValues) {
-    const bytes = new Uint8Array(6);
-    cryptoObj.getRandomValues(bytes);
-    value = bytes.reduce((acc, b) => acc * 256 + b, 0);
-  } else {
-    value = Math.floor(Math.random() * 2 ** 48);
-  }
-  return value.toString(36).padStart(10, '0');
+  if (!cryptoObj?.getRandomValues) return Math.floor(Math.random() * 2 ** 48);
+  const bytes = new Uint8Array(6);
+  cryptoObj.getRandomValues(bytes);
+  return bytes.reduce((acc, b) => acc * 256 + b, 0);
 }
 
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {

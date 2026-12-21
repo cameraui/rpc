@@ -11,7 +11,7 @@ import {
   formatErrorObject,
   handleStreamRequest,
   isViewerCall,
-  markViewerCall,
+  admitCall,
   openSession,
   outsideSession,
   probeSettings,
@@ -681,8 +681,7 @@ export class RPCClient implements RPCClientImpl {
             chunkId,
             data.totalChunks,
             (assembledData) => {
-              markViewerCall(assembledData, msg.headers);
-              runHandler(assembledData, msg);
+              if (admitCall(assembledData, msg.headers)) runHandler(assembledData, msg);
             },
             (error) => {
               console.error(`Error assembling chunks for ${pattern}:`, error);
@@ -708,8 +707,7 @@ export class RPCClient implements RPCClientImpl {
         } else {
           // the binary views into msg.data are safe, nats.js allocates one buffer per message
           const data = decodeMessage(msg.data);
-          markViewerCall(data, msg.headers);
-          runHandler(data, msg);
+          if (admitCall(data, msg.headers)) runHandler(data, msg);
         }
       } catch (error) {
         console.error(`Error processing message for ${pattern}:`, error);

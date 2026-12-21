@@ -32,6 +32,8 @@ PULL_CALLBACK_SUBJECT_PREFIX = "_rpc.cb."
 _YIELD_INTERVAL = 0.002
 
 CALLER_ROLE_HEADER = "Cui-Role"
+CALLER_CONN_HEADER = "Cui-Conn"
+REFUSED_CALL = object()
 
 _VIEWER_ROLE = "viewer"
 _caller_viewer: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -72,9 +74,46 @@ def from_viewer(headers: Mapping[str, str] | None) -> bool:
 
 
 def mark_viewer_call(data: Any, headers: Mapping[str, str] | None) -> Any:
-    if isinstance(data, dict) and from_viewer(headers):
-        return ViewerCall(cast(dict[str, Any], data))
-    return data
+    if not isinstance(data, dict) or not from_viewer(headers):
+        return data
+    message = cast(dict[str, Any], data)
+    conn_id = headers.get(CALLER_CONN_HEADER) if headers is not None else None
+    # a proxy without the header predates the check
+    if conn_id and not _bound_to_connection(message, conn_id):
+        return REFUSED_CALL
+    return ViewerCall(message)
+
+
+def _bound_to_connection(message: dict[str, Any], conn_id: str) -> bool:
+    # the responder answers on subjects built from these fields, with its own credentials
+    own = f"{conn_id}."
+    if "id" in message and not _own_subject(message["id"], own):
+        return False
+    params = message.get("params")
+    setup = params[0] if isinstance(params, list) and params else params  # pyright: ignore[reportUnknownVariableType]
+    if not isinstance(setup, dict):
+        return True
+    fields = cast(dict[str, Any], setup)
+    # a viewer may not subscribe to stream subjects, a stream from one could only feed someone else's
+    if "__stream" in fields or "__streamSubject" in fields:
+        return False
+    if "__iteratorId" in fields and not _own_subject(fields["__iteratorId"], own):
+        return False
+    if "__callbackSubject" not in fields:
+        return True
+    subject = fields["__callbackSubject"]
+    return _own_subject(subject, CALLBACK_SUBJECT_PREFIX + own) or _own_subject(
+        subject, PULL_CALLBACK_SUBJECT_PREFIX + own
+    )
+
+
+def _own_subject(value: Any, prefix: str) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) > len(prefix)
+        and value.startswith(prefix)
+        and not any(char in value for char in " \t\r\n*>")
+    )
 
 
 def as_caller(
