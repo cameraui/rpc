@@ -1,12 +1,15 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"os/exec"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -50,6 +53,9 @@ func TestPanicRecoveryAnswersAndKeepsServing(t *testing.T) {
 	}
 	client := connectFake(t, s, &ClientOptions{Timeout: 3 * time.Second})
 	proxy := client.CreateProxy("pr")
+	var logged syncBuffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
 
 	_, err := proxy.Invoke(context.Background(), "boom", []int{1})
 	if msg := internalErrorMessage(t, err); !strings.Contains(msg, "handler panic: runtime error: index out of range") {
@@ -58,6 +64,26 @@ func TestPanicRecoveryAnswersAndKeepsServing(t *testing.T) {
 	if got, err := proxy.Invoke(context.Background(), "echo", "still here"); err != nil || got != "still here" {
 		t.Errorf("follow-up call = %v, %v", got, err)
 	}
+	if out := logged.String(); !strings.Contains(out, "index out of range") || !strings.Contains(out, "handler_panic_test.go") {
+		t.Errorf("the log does not name the place: %q", out)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func TestStreamPanicIsReported(t *testing.T) {

@@ -134,6 +134,7 @@ func (c *Client) RegisterHandler(namespace string, handler any, opts ...HandlerO
 					client.flushTimeout(time.Second)
 					panic(r)
 				}
+				logPanic(r)
 			}
 			defer answerPanic()
 

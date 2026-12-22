@@ -3,7 +3,9 @@ package rpc
 import (
 	"context"
 	"fmt"
+	"log"
 	"reflect"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -398,6 +400,7 @@ func handleStreamRequestGo(parent context.Context, owner *sessionOwner, fn refle
 			client.flushTimeout(time.Second)
 			panic(r)
 		}
+		logPanic(r)
 	}()
 
 	result, err := callHandler(ctx, fn, args)
@@ -485,4 +488,8 @@ func isClosed(ch <-chan struct{}) bool {
 	default:
 		return false
 	}
+}
+
+func logPanic(r any) {
+	log.Printf("rpc: handler panic: %v\n%s", r, debug.Stack())
 }
