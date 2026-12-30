@@ -124,6 +124,10 @@ func handlePullCallbackRequestGo(
 			fmt.Sprintf("pull-callback handler's last parameter must be *CallbackInvoker, got %s", invokerParamType))
 	}
 
+	if err := authorizeCall(ctx, args); err != nil {
+		return nil, err
+	}
+
 	callArgs := make([]reflect.Value, numIn)
 	if first == 1 {
 		callArgs[0] = reflect.ValueOf(ctx)

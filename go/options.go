@@ -124,6 +124,7 @@ type handlerConfig struct {
 	pendingBytes          int
 	dropExpiredAll        bool
 	dropExpired           map[string]bool
+	authorize             AuthorizeFunc
 }
 
 // Error describes the error with its subscription and dropped messages.
@@ -213,6 +214,13 @@ func WithDropExpired(methods ...string) HandlerOption {
 		for _, m := range methods {
 			c.dropExpired[m] = true
 		}
+	}
+}
+
+// WithAuthorize asks authorize before every call with a known caller, sessions included.
+func WithAuthorize(authorize AuthorizeFunc) HandlerOption {
+	return func(c *handlerConfig) {
+		c.authorize = authorize
 	}
 }
 

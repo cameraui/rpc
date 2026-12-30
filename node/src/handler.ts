@@ -3,7 +3,18 @@ import { ERROR_CODES } from './types.js';
 
 import type { MsgHdrs } from '@nats-io/nats-core';
 import type { RPCClient } from './client.js';
-import type { CallbackInvocation, CallbackMessage, OrphanProbeOptions, PullIteratorRequest, PullIteratorResponse, RPCError, RPCMessage, StreamMessage } from './types.js';
+import type {
+  AuthorizeCall,
+  CallbackInvocation,
+  CallbackMessage,
+  OrphanProbeOptions,
+  PullIteratorRequest,
+  PullIteratorResponse,
+  RPCCaller,
+  RPCError,
+  RPCMessage,
+  StreamMessage,
+} from './types.js';
 
 const STREAM_SUBJECT_PREFIX = 'stream.';
 const CALLBACK_SUBJECT_PREFIX = 'rpc.cb.';
@@ -28,13 +39,15 @@ interface AsyncStore<T> {
 
 export const CALLER_ROLE_HEADER = 'Cui-Role';
 export const CALLER_CONN_HEADER = 'Cui-Conn';
+export const CALLER_USER_HEADER = 'Cui-User';
+export const CALLER_ACCESS_HEADER = 'Cui-Access';
 
 const VIEWER_ROLE = 'viewer';
-const VIEWER_CALL = Symbol('viewerCall');
+const CALLER = Symbol('caller');
 
 const sessionStore = createAsyncStore<AbortSignal>();
-const callerStore = createAsyncStore<true>();
-let syncViewer = false; // node < 24 gets no store, there the flag only holds until the method's first await
+const callerStore = createAsyncStore<RPCCaller>();
+let syncCaller: RPCCaller | undefined; // node < 24 gets no store, there it only holds until the method's first await
 
 const yieldToEventLoop: () => Promise<void> =
   typeof setImmediate === 'function' ? () => new Promise((resolve) => setImmediate(resolve)) : () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -44,20 +57,36 @@ export function sessionSignal(): AbortSignal | undefined {
 }
 
 export function outsideSession<R>(fn: () => R): R {
-  const outsideCaller = callerStore ? () => callerStore.exit(fn) : () => withSyncViewer(false, fn);
+  const outsideCaller = callerStore ? () => callerStore.exit(fn) : () => withSyncCaller(undefined, fn);
   return sessionStore ? sessionStore.exit(outsideCaller) : outsideCaller();
 }
 
+export function caller(): RPCCaller | undefined {
+  return callerStore ? callerStore.getStore() : syncCaller;
+}
+
 export function callerIsViewer(): boolean {
-  return callerStore ? callerStore.getStore() === true : syncViewer;
+  return caller()?.viewer === true;
 }
 
 export function admitCall(data: unknown, headers: MsgHdrs | undefined): boolean {
-  if (!data || typeof data !== 'object' || !headers?.values(CALLER_ROLE_HEADER).includes(VIEWER_ROLE)) return true;
-  (data as Record<symbol, boolean>)[VIEWER_CALL] = true;
+  if (!data || typeof data !== 'object' || !headers) return true;
+  const from = callerFrom(headers);
+  if (!from) return true;
+  (data as Record<symbol, RPCCaller>)[CALLER] = from;
+  if (!from.viewer) return true;
   const connId = headers.get(CALLER_CONN_HEADER);
   // a proxy without the header predates the check
   return !connId || boundToConnection(data as RPCMessage, connId);
+}
+
+function callerFrom(headers: MsgHdrs): RPCCaller | undefined {
+  const viewer = headers.values(CALLER_ROLE_HEADER).includes(VIEWER_ROLE);
+  // the proxy appends its own headers last
+  const userId = headers.last(CALLER_USER_HEADER);
+  if (!viewer && !userId) return undefined;
+  const access = headers.last(CALLER_ACCESS_HEADER);
+  return { viewer, ...(userId && { userId }), ...(access && { access }) };
 }
 
 // the responder answers on subjects built from these fields, with its own credentials
@@ -66,8 +95,8 @@ function boundToConnection(msg: RPCMessage, connId: string): boolean {
   if (msg.id !== undefined && !ownSubject(msg.id, own)) return false;
   const kind = sessionKind(msg.params);
   if (!kind) return true;
-  // a viewer may not subscribe to stream subjects, a stream from one could only feed someone else's
-  if (kind === 'stream') return false;
+  // the subject ends in the id of the call, any other would feed someone else's stream
+  if (kind === 'stream') return ownSubject(msg.params.__streamSubject, STREAM_SUBJECT_PREFIX) && msg.params.__streamSubject.endsWith(`.${msg.id}`);
   const setup = sessionSetup(kind, msg.params);
   if (setup.__iteratorId !== undefined && !ownSubject(setup.__iteratorId, own)) return false;
   if (setup.__callbackSubject === undefined) return true;
@@ -83,12 +112,27 @@ function sessionSetup(kind: Exclude<SessionKind, 'stream'>, params: any): any {
   return params?.__pullIterator || params?.__pullCallback ? params : params[0];
 }
 
-export function isViewerCall(msg: object): boolean {
-  return (msg as Record<symbol, boolean>)[VIEWER_CALL] === true;
+export function callerOf(msg: object): RPCCaller | undefined {
+  return (msg as Record<symbol, RPCCaller | undefined>)[CALLER];
 }
 
-export function asViewer<R>(fn: () => R): R {
-  return callerStore ? callerStore.run(true, fn) : withSyncViewer(true, fn);
+export function asCaller<R>(from: RPCCaller, fn: () => R): R {
+  return callerStore ? callerStore.run(from, fn) : withSyncCaller(from, fn);
+}
+
+export function authorized(method: string, handler: MethodHandler, authorize: AuthorizeCall): MethodHandler {
+  return (...args) => {
+    const from = caller();
+    if (!from) return handler(...args);
+    const admitted = authorize(method, args, from);
+    if (!isThenable(admitted)) return handler(...args);
+    // without a store the caller is gone after the await
+    return admitted.then(() => asCaller(from, () => handler(...args)));
+  };
+}
+
+export function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return value !== null && (typeof value === 'object' || typeof value === 'function') && typeof (value as PromiseLike<unknown>).then === 'function';
 }
 
 export class SessionOwner {
@@ -604,8 +648,9 @@ async function servePullSession(
     return reason instanceof RPCException ? { id: iteratorId, type: 'error', error: formatErrorObject(reason) } : undefined;
   };
 
-  // a step runs on the consumer's request, outside the viewer call that opened the session
-  const next = callerIsViewer() ? (producer: Producer) => asViewer(() => producer.next()) : (producer: Producer) => producer.next();
+  // a step runs on the consumer's request, outside the call that opened the session
+  const from = caller();
+  const next = from ? (producer: Producer) => asCaller(from, () => producer.next()) : (producer: Producer) => producer.next();
 
   const advance = async (producer: Producer): Promise<PullIteratorResponse> => {
     // a frame that failed between steps, the producer does not run again
@@ -783,13 +828,13 @@ function inSession<R>(signal: AbortSignal, fn: () => R): R {
   return sessionStore ? sessionStore.run(signal, fn) : fn();
 }
 
-function withSyncViewer<R>(viewer: boolean, fn: () => R): R {
-  const outer = syncViewer;
-  syncViewer = viewer;
+function withSyncCaller<R>(from: RPCCaller | undefined, fn: () => R): R {
+  const outer = syncCaller;
+  syncCaller = from;
   try {
     return fn();
   } finally {
-    syncViewer = outer;
+    syncCaller = outer;
   }
 }
 

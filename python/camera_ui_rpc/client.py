@@ -59,13 +59,15 @@ from .executor import get_executor
 from .handler import (
     REFUSED_CALL,
     as_caller,
+    authorize_call,
+    call_args,
+    caller_from,
     format_error_dict,
-    from_viewer,
     handle_callback_request,
     handle_normal_rpc,
     handle_pull_callback_request,
     handle_pull_iterator_request,
-    mark_viewer_call,
+    mark_call,
     refuse_stream,
     run_in_background,
     set_up_session,
@@ -74,6 +76,7 @@ from .handler import (
 from .patches import ARRIVAL_STAMPS, ArrivalMsg, NatsConnection, connect
 from .service import RPCService
 from .types import (
+    AuthorizeCall,
     CallbackParams,
     ChunkedTransferHeader,
     ConnectionOptions,
@@ -1316,9 +1319,7 @@ class RPCClient(RPCClientProtocol):
                         return
 
                     def on_complete(assembled_data: Any) -> None:
-                        marked = (
-                            mark_viewer_call(assembled_data, msg.headers) if marks_caller else assembled_data
-                        )
+                        marked = mark_call(assembled_data, msg.headers) if marks_caller else assembled_data
                         if marked is not REFUSED_CALL:
                             assembled_queue.append(marked)
 
@@ -1360,7 +1361,7 @@ class RPCClient(RPCClientProtocol):
                     # views into msg.data are safe, nats-py hands over one bytes object per message
                     data = decode_message(msg.data)
                     if marks_caller:
-                        data = mark_viewer_call(data, msg.headers)
+                        data = mark_call(data, msg.headers)
                         if data is REFUSED_CALL:
                             return
                     if with_arrival:
@@ -1475,7 +1476,7 @@ class RPCClient(RPCClientProtocol):
         def deliver_assembled(
             subject: str, assembled: Any, headers: Mapping[str, str] | None, size: Any
         ) -> None:
-            marked = mark_viewer_call(assembled, headers) if marks_caller else assembled
+            marked = mark_call(assembled, headers) if marks_caller else assembled
             if marked is not REFUSED_CALL:
                 deliver(subject, marked, True, size if isinstance(size, int) else 0)
 
@@ -1484,8 +1485,8 @@ class RPCClient(RPCClientProtocol):
             headers = msg.headers
             chunk_type = headers.get("x-chunked-transfer") if headers else None
             if not headers or chunk_type not in ("header", "chunk"):
-                if marks_caller and from_viewer(headers):
-                    marked = mark_viewer_call(decode_message(msg.data), headers)
+                if marks_caller and caller_from(headers) is not None:
+                    marked = mark_call(decode_message(msg.data), headers)
                     if marked is not REFUSED_CALL:
                         deliver(subject, marked, True, len(msg.data))
                     return
@@ -2651,6 +2652,7 @@ class RPCClient(RPCClientProtocol):
         orphan_probe: OrphanProbeOptions | Literal[False] | None = None,
         namespace_subscription: bool = False,
         drop_expired: bool | Collection[str] = False,
+        authorize: AuthorizeCall | None = None,
     ) -> Callable[[], Coroutine[Any, Any, None]]:
         if namespace_subscription and not _namespace_subscribable(namespace):
             raise ValueError(
@@ -2809,6 +2811,7 @@ class RPCClient(RPCClientProtocol):
                 msg: Any,
                 arrived: float | None = None,
                 *,
+                method: str = method,
                 handler: Any = handler,
                 method_names: list[str] = method_names,
                 handler_is_async: bool = handler_is_async,
@@ -2878,6 +2881,11 @@ class RPCClient(RPCClientProtocol):
                         # streams run in their own task, awaiting them would block the next messages of the subscription
                         stream_id = cast(str, message["id"])
                         try:
+                            await authorize_call(authorize, method, args)
+                        except Exception as e:
+                            await refuse_stream(client, stream_id, stream_subject, format_error_dict(e))
+                            return
+                        try:
                             stream_cleanup, _ = start_stream_request(
                                 handler,
                                 args,
@@ -2899,6 +2907,7 @@ class RPCClient(RPCClientProtocol):
                     elif is_pull_iterator:
                         args = cast(list[Any], pull_params.get("args", []))
                         iterator_id = cast(str, pull_params.get("__iteratorId", message["id"]))
+                        await authorize_call(authorize, method, args)
                         cleanup = await set_up_session(
                             handle_pull_iterator_request(
                                 handler,
@@ -2930,6 +2939,7 @@ class RPCClient(RPCClientProtocol):
                         pc_iterator_id = cast(str, pc_params.get("__iteratorId", message["id"]))
                         pc_callback_subject = cast(str, pc_params.get("__callbackSubject", ""))
                         pc_oneway_methods = cast(list[str], pc_params.get("__onewayMethods", []))
+                        await authorize_call(authorize, method, pc_args)
 
                         pc_cleanup = await set_up_session(
                             handle_pull_callback_request(
@@ -2975,6 +2985,7 @@ class RPCClient(RPCClientProtocol):
                         )
                         callback_subject = cast(str, _cb_params["__callbackSubject"])
                         cb_args = cast(list[Any], _cb_params.get("args", []))
+                        await authorize_call(authorize, method, cb_args)
 
                         cb_cleanup = await set_up_session(
                             handle_callback_request(
@@ -2999,10 +3010,12 @@ class RPCClient(RPCClientProtocol):
                         response["result"] = {"ok": True}
                         reply_subject = f"rpc.reply.{message['id']}"
                         await client.publish(reply_subject, response)
-                    elif slots is not None:
-                        await start_limited(slots, handler, message, response, entry, arrived)
                     else:
-                        await call_normal(handler, handler_is_async, message, response, entry)
+                        await authorize_call(authorize, method, call_args(params))
+                        if slots is not None:
+                            await start_limited(slots, handler, message, response, entry, arrived)
+                        else:
+                            await call_normal(handler, handler_is_async, message, response, entry)
 
                 except asyncio.CancelledError:
                     await answer_closed(message, response)

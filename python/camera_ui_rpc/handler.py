@@ -12,11 +12,13 @@ from typing import Any, Protocol, cast
 
 from .errors import RPCException, create_error, reported_error
 from .types import (
+    AuthorizeCall,
     CallbackInvocation,
     CallbackMessage,
     ErrorCode,
     PullIteratorRequest,
     PullIteratorResponse,
+    RPCCaller,
     RPCClient,
     RPCError,
     RPCResponse,
@@ -33,11 +35,13 @@ _YIELD_INTERVAL = 0.002
 
 CALLER_ROLE_HEADER = "Cui-Role"
 CALLER_CONN_HEADER = "Cui-Conn"
+CALLER_USER_HEADER = "Cui-User"
+CALLER_ACCESS_HEADER = "Cui-Access"
 REFUSED_CALL = object()
 
 _VIEWER_ROLE = "viewer"
-_caller_viewer: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "camera_ui_rpc_caller_viewer", default=False
+_caller: contextvars.ContextVar[RPCCaller | None] = contextvars.ContextVar(
+    "camera_ui_rpc_caller", default=None
 )
 
 _background: set[asyncio.Future[Any]] = set()
@@ -60,28 +64,56 @@ _leave_task: Callable[[asyncio.AbstractEventLoop, asyncio.Task[Any]], None] | No
 )
 
 
-class ViewerCall(dict[str, Any]):
-    __slots__ = ()
+class CallerCall(dict[str, Any]):
+    __slots__ = ("caller",)
+
+    def __init__(self, message: dict[str, Any], caller: RPCCaller) -> None:
+        super().__init__(message)
+        self.caller = caller
+
+
+def caller() -> RPCCaller | None:
+    return _caller.get()
 
 
 def caller_is_viewer() -> bool:
-    return _caller_viewer.get()
+    current = _caller.get()
+    return current is not None and current.viewer
 
 
-def from_viewer(headers: Mapping[str, str] | None) -> bool:
-    # the proxy appends the role line last, nats-py keeps the last value of a repeated header
-    return headers is not None and headers.get(CALLER_ROLE_HEADER) == _VIEWER_ROLE
+def caller_from(headers: Mapping[str, str] | None) -> RPCCaller | None:
+    if headers is None:
+        return None
+    # the proxy appends its own lines last, nats-py keeps the last value of a repeated header
+    viewer = headers.get(CALLER_ROLE_HEADER) == _VIEWER_ROLE
+    user_id = headers.get(CALLER_USER_HEADER)
+    if not viewer and not user_id:
+        return None
+    access = headers.get(CALLER_ACCESS_HEADER)
+    return RPCCaller(viewer, user_id or None, access or None)
 
 
-def mark_viewer_call(data: Any, headers: Mapping[str, str] | None) -> Any:
-    if not isinstance(data, dict) or not from_viewer(headers):
+def mark_call(data: Any, headers: Mapping[str, str] | None) -> Any:
+    if headers is None or not isinstance(data, dict):
         return data
+    current = caller_from(headers)
+    if current is None:
+        return cast(Any, data)
     message = cast(dict[str, Any], data)
-    conn_id = headers.get(CALLER_CONN_HEADER) if headers is not None else None
+    conn_id = headers.get(CALLER_CONN_HEADER)
     # a proxy without the header predates the check
-    if conn_id and not _bound_to_connection(message, conn_id):
+    if current.viewer and conn_id and not _bound_to_connection(message, conn_id):
         return REFUSED_CALL
-    return ViewerCall(message)
+    return CallerCall(message, current)
+
+
+async def authorize_call(authorize: AuthorizeCall | None, method: str, args: list[Any]) -> None:
+    current = _caller.get()
+    if authorize is None or current is None:
+        return
+    admitted = authorize(method, args, current)
+    if admitted is not None:
+        await admitted
 
 
 def _bound_to_connection(message: dict[str, Any], conn_id: str) -> bool:
@@ -94,9 +126,14 @@ def _bound_to_connection(message: dict[str, Any], conn_id: str) -> bool:
     if not isinstance(setup, dict):
         return True
     fields = cast(dict[str, Any], setup)
-    # a viewer may not subscribe to stream subjects, a stream from one could only feed someone else's
+    # the subject ends in the id of the call, any other would feed someone else's stream
     if "__stream" in fields or "__streamSubject" in fields:
-        return False
+        subject = fields.get("__streamSubject")
+        return (
+            "id" in message
+            and _own_subject(subject, STREAM_SUBJECT_PREFIX)
+            and str(subject).endswith(f".{message['id']}")
+        )
     if "__iteratorId" in fields and not _own_subject(fields["__iteratorId"], own):
         return False
     if "__callbackSubject" not in fields:
@@ -121,16 +158,16 @@ def as_caller(
 ) -> Callable[..., Coroutine[Any, Any, None]]:
     @wraps(handle)
     async def run(message: Any, *args: Any, **kwargs: Any) -> None:
-        viewer = isinstance(message, ViewerCall)
-        # a subscription made during a viewer call keeps that call's context
-        if viewer == _caller_viewer.get():
+        current = message.caller if isinstance(message, CallerCall) else None
+        # a subscription made during a call keeps that call's context
+        if current == _caller.get():
             await handle(message, *args, **kwargs)
             return
-        token = _caller_viewer.set(viewer)
+        token = _caller.set(current)
         try:
             await handle(message, *args, **kwargs)
         finally:
-            _caller_viewer.reset(token)
+            _caller.reset(token)
 
     return run
 
@@ -441,9 +478,11 @@ def start_stream_request(
     return session.close, session.task
 
 
-async def refuse_stream(client: RPCClient, request_id: str, stream_subject: Any) -> None:
+async def refuse_stream(
+    client: RPCClient, request_id: str, stream_subject: Any, error: RPCError | None = None
+) -> None:
     _check_control_subject(stream_subject, STREAM_SUBJECT_PREFIX)
-    message: StreamMessage = {"id": request_id, "type": "error", "error": _connection_closed()}
+    message: StreamMessage = {"id": request_id, "type": "error", "error": error or _connection_closed()}
     await client.publish(stream_subject, message)
 
 
@@ -459,14 +498,19 @@ async def handle_stream_request(
     await asyncio.wait((task,))
 
 
+def call_args(params: Any) -> list[Any]:
+    if isinstance(params, list):
+        return cast(list[Any], params)
+    return [params] if params is not None else []
+
+
 async def handle_normal_rpc(
     handler: Callable[..., Any],
     params: Any,
     io_pool: ThreadPoolExecutor,
     handler_is_async: bool | None = None,
 ) -> Any:
-    if not isinstance(params, list):
-        params = [params] if params is not None else []
+    params = call_args(params)
 
     if handler_is_async is None:
         handler_is_async = is_async_function(handler)

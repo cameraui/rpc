@@ -72,7 +72,7 @@ func (c *Client) RegisterHandler(namespace string, handler any, opts ...HandlerO
 	var unsubscribers []func()
 	owner := newSessionOwner()
 	reg := newHandlerRegistration(client)
-	runners := make(map[string]func(data []byte, arrived time.Time, viewer bool), len(methods))
+	runners := make(map[string]func(data []byte, arrived time.Time, caller *Caller), len(methods))
 
 	for methodName, fn := range methods {
 		fnCopy := fn
@@ -84,7 +84,7 @@ func (c *Client) RegisterHandler(namespace string, handler any, opts ...HandlerO
 		}
 		serial := reg.addMethod()
 
-		runners[methodName] = func(data []byte, arrived time.Time, viewer bool) {
+		runners[methodName] = func(data []byte, arrived time.Time, caller *Caller) {
 			var msg RPCMessage
 			if err := DecodeMessageInto(data, &msg); err != nil {
 				return
@@ -150,7 +150,7 @@ func (c *Client) RegisterHandler(namespace string, handler any, opts ...HandlerO
 				}
 			}
 
-			sessionCtx := withCaller(owner.ctx, viewer)
+			sessionCtx := withCaller(owner.ctx, caller, methodName, cfg.authorize)
 
 			if isStreamRequest(msg.Params) {
 				streamSubject, args := extractStreamParams(msg.Params)
@@ -241,7 +241,7 @@ func (c *Client) RegisterHandler(namespace string, handler any, opts ...HandlerO
 				reply()
 			}
 
-			ctx, cancel := callContext(withCaller(reg.callCtx, viewer), takesCtx)
+			ctx, cancel := callContext(withCaller(reg.callCtx, caller, methodName, cfg.authorize), takesCtx)
 			if slots == nil && !reg.drains {
 				defer cancel()
 				serve(ctx)
@@ -329,7 +329,7 @@ func (c *Client) RegisterHandler(namespace string, handler any, opts ...HandlerO
 	}
 
 	// expiring methods are served from a lane, so their queue wait is measured on this side
-	reg.lanes = newLaneSet(client, prefix, cfg.pendingMsgs, cfg.pendingBytes, func(method string) func([]byte, time.Time, bool) {
+	reg.lanes = newLaneSet(client, prefix, cfg.pendingMsgs, cfg.pendingBytes, func(method string) func([]byte, time.Time, *Caller) {
 		if !cfg.namespaceSubscription && !cfg.dropsExpired(method) {
 			return nil
 		}
@@ -337,7 +337,7 @@ func (c *Client) RegisterHandler(namespace string, handler any, opts ...HandlerO
 	})
 
 	if cfg.namespaceSubscription {
-		entry := &subscriptionEntry{pattern: prefix + ">", queue: cfg.queue, routed: func(subject string, data []byte, viewer bool) {
+		entry := &subscriptionEntry{pattern: prefix + ">", queue: cfg.queue, routed: func(subject string, data []byte, caller *Caller) {
 			method := strings.TrimPrefix(subject, prefix)
 			if method == methodsSubject {
 				answerMethods(data)
@@ -346,7 +346,7 @@ func (c *Client) RegisterHandler(namespace string, handler any, opts ...HandlerO
 				if cfg.dropsExpired(method) {
 					arrived = time.Now()
 				}
-				lane.push(data, arrived, viewer)
+				lane.push(data, arrived, caller)
 			} else {
 				answerUnknownMethod(client, method, data, methodNames)
 			}
@@ -369,10 +369,10 @@ func (c *Client) RegisterHandler(namespace string, handler any, opts ...HandlerO
 			opts = append(opts, pendingLimits(cfg.pendingMsgs, cfg.pendingBytes))
 		}
 		for methodName, run := range runners {
-			handle := func(_ string, data []byte, viewer bool) { run(data, time.Time{}, viewer) }
+			handle := func(_ string, data []byte, caller *Caller) { run(data, time.Time{}, caller) }
 			if cfg.dropsExpired(methodName) {
 				lane := reg.lanes.lane(methodName)
-				handle = func(_ string, data []byte, viewer bool) { lane.push(data, time.Now(), viewer) }
+				handle = func(_ string, data []byte, caller *Caller) { lane.push(data, time.Now(), caller) }
 			}
 			entry := &subscriptionEntry{pattern: prefix + methodName, queue: cfg.queue, opts: opts, routed: handle}
 			if err := subscribe(entry); err != nil {
@@ -639,6 +639,10 @@ func callHandler(ctx context.Context, fn reflect.Value, params any) (any, error)
 		case msgpackrUndefined, *msgpackrUndefined, []any:
 			args[i] = NormalizeUndefined(args[i])
 		}
+	}
+
+	if err := authorizeCall(ctx, args); err != nil {
+		return nil, err
 	}
 
 	fixed := numIn

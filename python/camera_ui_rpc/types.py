@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import ssl
-from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Mapping
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import (
     TYPE_CHECKING,
@@ -31,6 +32,16 @@ P = ParamSpec("P")
 T_co_proxy = TypeVar("T_co_proxy", covariant=True)
 
 CloseHandler = Callable[[], Coroutine[Any, Any, None]]
+
+
+@dataclass(frozen=True, slots=True)
+class RPCCaller:
+    viewer: bool
+    user_id: str | None = None
+    access: str | None = None
+
+
+AuthorizeCall = Callable[[str, list[Any], RPCCaller], Awaitable[None] | None]
 
 
 @runtime_checkable
@@ -89,6 +100,7 @@ class RPCClient(Protocol):
         orphan_probe: OrphanProbeOptions | Literal[False] | None = None,
         namespace_subscription: bool = False,
         drop_expired: bool | Collection[str] = False,
+        authorize: AuthorizeCall | None = None,
     ) -> Callable[[], Coroutine[Any, Any, None]]: ...
     async def call_with_callback(
         self,

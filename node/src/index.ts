@@ -11,9 +11,10 @@ export { RPCClass, RPCMethod, RPCNested, RPCProperty } from './decorators.js';
 
 export { rpcCallbacks } from './utils.js';
 
-export { CALLER_CONN_HEADER, callerIsViewer, CALLER_ROLE_HEADER, sessionSignal } from './handler.js';
+export { caller, CALLER_ACCESS_HEADER, CALLER_CONN_HEADER, CALLER_ROLE_HEADER, CALLER_USER_HEADER, callerIsViewer, sessionSignal } from './handler.js';
 
 export type {
+  AuthorizeCall,
   CallbackInvocation,
   CallbackMessage,
   CallbackParams,
@@ -23,6 +24,7 @@ export type {
   PullCallbackCallOptions,
   PullCallbackParams,
   RPCAuthOptions,
+  RPCCaller,
   RPCClient,
   RPCClientOptions,
   RPCError,

@@ -6,12 +6,16 @@ import { assembleFrame, decode, decodeMessage, encode, encodeMessage, encodeMess
 import { extractNestedMethodsWithDecorators, extractNestedMethodsWithoutDecorators } from './decorators.js';
 import { createError, markLocalNoResponders, RPCException } from './errors.js';
 import {
-  asViewer,
+  admitCall,
+  asCaller,
+  authorized,
+  CALLER_ACCESS_HEADER,
+  CALLER_USER_HEADER,
+  callerOf,
   callNormalRPC,
   formatErrorObject,
   handleStreamRequest,
-  isViewerCall,
-  admitCall,
+  isThenable,
   openSession,
   outsideSession,
   probeSettings,
@@ -28,6 +32,7 @@ import type { ServiceInfo } from '@nats-io/services';
 import type { NodeConnectionOptions } from '@nats-io/transport-node';
 import type { MethodHandler, SessionKind } from './handler.js';
 import type {
+  AuthorizeCall,
   CallbackInvocation,
   CallbackMessage,
   CallbackParams,
@@ -1120,12 +1125,12 @@ export class RPCClient implements RPCClientImpl {
     return assembleFrame(parts);
   }
 
-  private publishRequest(subject: string, message: RPCMessage, reply: string): Promise<void> {
+  private publishRequest(subject: string, message: RPCMessage, reply: string, headers?: MsgHdrs): Promise<void> {
     if (this.options.zeroCopyBinaries !== true) {
-      return this.publish(subject, message, { reply });
+      return this.publish(subject, message, { reply, headers });
     }
     try {
-      return this.publishOrChunk(subject, message, { reply }, true) ?? Promise.resolve();
+      return this.publishOrChunk(subject, message, { reply, headers }, true) ?? Promise.resolve();
     } catch (error) {
       return Promise.reject(error);
     }
@@ -1394,7 +1399,7 @@ export class RPCClient implements RPCClientImpl {
   ): Promise<{ result: TResponse; methods?: string[]; timing?: RPCCallTiming }> {
     const startedAt = opts?.timing === true ? Date.now() : 0;
     const { result, methods, timing } = await this.withNoResponderRetry(
-      () => this._callOnce<TResponse>(subject, args, opts?.discover === true, opts?.timing === true, opts?.timeout),
+      () => this._callOnce<TResponse>(subject, args, opts?.discover === true, opts?.timing === true, opts?.timeout, callerHeaders(opts?.onBehalfOf)),
       opts?.noResponderRetry,
       opts,
     );
@@ -1413,6 +1418,7 @@ export class RPCClient implements RPCClientImpl {
     discover = false,
     timing = false,
     timeoutMs?: number,
+    callHeaders?: MsgHdrs,
   ): Promise<{ result: TResponse; methods?: string[]; timing?: RPCTiming }> {
     if (!this.isConnected && !this.isClosed) {
       await this.connect();
@@ -1472,7 +1478,7 @@ export class RPCClient implements RPCClientImpl {
       const send = (): void => {
         // what is left of the timeout once a held request goes out
         message.__ttl = Math.max(1, Math.ceil(deadline - performance.now()));
-        this.publishRequest(subject, message, replySubject).catch((error) => {
+        this.publishRequest(subject, message, replySubject, callHeaders).catch((error) => {
           if (this.pendingRequests.delete(id)) {
             clearTimeout(timeoutHandle);
             reject(error);
@@ -2526,6 +2532,7 @@ export class RPCClient implements RPCClientImpl {
       orphanProbe?: OrphanProbeOptions | false;
       namespaceSubscription?: boolean;
       dropExpired?: boolean | string[];
+      authorize?: AuthorizeCall;
     },
   ): Promise<() => Promise<void>> {
     if (options?.namespaceSubscription === true && !namespaceSubscribable(namespace)) {
@@ -2553,6 +2560,9 @@ export class RPCClient implements RPCClientImpl {
     const owner = new SessionOwner();
 
     const handlersMap = options?.withoutDecorators ? extractNestedMethodsWithoutDecorators(handlers) : extractNestedMethodsWithDecorators(handlers);
+    if (options?.authorize) {
+      for (const [method, handler] of Object.entries(handlersMap)) handlersMap[method] = authorized(method, handler, options.authorize);
+    }
     const methodNames = Object.keys(handlersMap);
     const probe = probeSettings(options?.orphanProbe ?? client.options.orphanProbe);
 
@@ -2704,7 +2714,8 @@ export class RPCClient implements RPCClientImpl {
         }
 
         const kind = sessionKind(msg.params);
-        if (isViewerCall(msg)) return asViewer(() => (kind ? handleSession(kind, handler, method, msg, response) : handleCall(handler, msg, response)));
+        const from = callerOf(msg);
+        if (from) return asCaller(from, () => (kind ? handleSession(kind, handler, method, msg, response) : handleCall(handler, msg, response)));
         return kind ? handleSession(kind, handler, method, msg, response) : handleCall(handler, msg, response);
       };
     };
@@ -2899,7 +2910,11 @@ export class RPCClient implements RPCClientImpl {
       client = this;
     }
 
-    const proxy = createProxy<T>(client, namespace, [], undefined, options?.onTiming, { noResponderRetry: options?.noResponderRetry, timeout: options?.timeout });
+    const proxy = createProxy<T>(client, namespace, [], undefined, options?.onTiming, {
+      noResponderRetry: options?.noResponderRetry,
+      timeout: options?.timeout,
+      onBehalfOf: options?.onBehalfOf,
+    });
 
     if (options?.isolatedConnection) {
       (proxy as any)._isolatedClient = client;
@@ -3022,6 +3037,14 @@ function encodedSize(message: unknown): number {
   return parts instanceof Uint8Array ? parts.length : parts.size;
 }
 
+function callerHeaders(user: ProxyCallOptions['onBehalfOf']): MsgHdrs | undefined {
+  if (!user) return undefined;
+  const hdrs = headers();
+  hdrs.set(CALLER_USER_HEADER, user.userId);
+  hdrs.set(CALLER_ACCESS_HEADER, user.access);
+  return hdrs;
+}
+
 function copyHeaders(source: MsgHdrs | undefined): MsgHdrs {
   const hdrs = headers();
   for (const key of source?.keys() ?? []) {
@@ -3091,8 +3114,4 @@ function pastTtl(msg: RPCMessage, since: number): boolean {
 
 function isRequest(msg: unknown): msg is RPCMessage {
   return typeof (msg as RPCMessage | null | undefined)?.id === 'string';
-}
-
-function isThenable(value: unknown): value is PromiseLike<unknown> {
-  return value !== null && (typeof value === 'object' || typeof value === 'function') && typeof (value as { then?: unknown }).then === 'function';
 }

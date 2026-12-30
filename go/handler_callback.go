@@ -69,6 +69,10 @@ func handleCallbackRequestGo(parent context.Context, fn reflect.Value, args []an
 		}
 	}()
 
+	if err := authorizeCall(ctx, args); err != nil {
+		return nil, err
+	}
+
 	numIn := fnType.NumIn()
 	callArgs := make([]reflect.Value, numIn)
 	argIdx := 0

@@ -7,7 +7,16 @@ from typing import Any
 import pytest
 from test_drain import DrainNC, answers, make_client, until
 
-from camera_ui_rpc import CALLER_CONN_HEADER, CALLER_ROLE_HEADER, caller_is_viewer
+from camera_ui_rpc import (
+    CALLER_ACCESS_HEADER,
+    CALLER_CONN_HEADER,
+    CALLER_ROLE_HEADER,
+    CALLER_USER_HEADER,
+    RPCCaller,
+    RPCException,
+    caller,
+    caller_is_viewer,
+)
 from camera_ui_rpc.codec import decode, encode
 
 VIEWER = (CALLER_ROLE_HEADER, "viewer")
@@ -194,8 +203,16 @@ def served(request: dict[str, Any], headers: bytes = ON_C1) -> list[str]:
             },
             "rpc.reply.c1.3",
         ),
+        (
+            {
+                "id": "c1.4",
+                "method": "pull",
+                "params": {"__stream": True, "__streamSubject": "stream.x.c1.4", "args": []},
+            },
+            "stream.x.c1.4",
+        ),
     ],
-    ids=["call", "pull", "callback"],
+    ids=["call", "pull", "callback", "stream"],
 )
 def test_a_viewer_call_is_answered_under_its_own_connection(request_: dict[str, Any], reply: str) -> None:
     assert reply in served(request_)
@@ -220,10 +237,25 @@ def test_a_viewer_call_is_answered_under_its_own_connection(request_: dict[str, 
         {
             "id": "c1.4",
             "method": "viewer",
-            "params": {"__stream": True, "__streamSubject": "stream.x.c1.4", "args": []},
+            "params": {"__stream": True, "__streamSubject": "stream.x.c2.4", "args": []},
         },
+        {
+            "id": "c1.4",
+            "method": "viewer",
+            "params": {"__stream": True, "__streamSubject": "stream.x.c1.5", "args": []},
+        },
+        {"method": "viewer", "params": {"__stream": True, "__streamSubject": "stream.x.c1.4", "args": []}},
     ],
-    ids=["foreign id", "wildcard id", "unknown method", "foreign iterator", "foreign callback", "stream"],
+    ids=[
+        "foreign id",
+        "wildcard id",
+        "unknown method",
+        "foreign iterator",
+        "foreign callback",
+        "foreign stream",
+        "stream of another call",
+        "stream without an id",
+    ],
 )
 def test_a_viewer_call_bound_to_another_connection_is_dropped(request_: dict[str, Any]) -> None:
     assert served(request_) == []
@@ -231,3 +263,172 @@ def test_a_viewer_call_bound_to_another_connection_is_dropped(request_: dict[str
 
 def test_a_viewer_call_from_a_proxy_without_the_connection_is_served() -> None:
     assert "rpc.reply.c2.1" in served({"id": "c2.1", "method": "viewer", "params": []}, header_block(VIEWER))
+
+
+USER = header_block(VIEWER, (CALLER_USER_HEADER, "u1"), (CALLER_ACCESS_HEADER, "h1"))
+USER_CALLER = RPCCaller(True, "u1", "h1")
+
+KINDS = {
+    "call": ("call", ["cam1"], "rpc.reply.r1"),
+    "sync call": ("plain", ["cam1"], "rpc.reply.r1"),
+    "pull": ("items", [{"__pullIterator": True, "args": ["cam1"]}], "rpc.reply.r1"),
+    "callback": (
+        "watch",
+        [{"__callback": True, "__callbackSubject": "rpc.cb.r1", "args": ["cam1"]}],
+        "rpc.reply.r1",
+    ),
+    "pull callback": (
+        "frames",
+        [{"__pullCallback": True, "__callbackSubject": "_rpc.cb.r1", "args": ["cam1"]}],
+        "rpc.reply.r1",
+    ),
+    "stream": (
+        "items",
+        {"__stream": True, "__streamSubject": "stream.r1", "args": ["cam1"]},
+        "stream.r1",
+    ),
+}
+
+
+class Who:
+    def __init__(self) -> None:
+        self.seen: list[RPCCaller | None] = []
+
+    def handlers(self) -> dict[str, Any]:
+        async def call(_camera_id: str) -> str:
+            await asyncio.sleep(0)
+            self.seen.append(caller())
+            return "ran"
+
+        def plain(_camera_id: str) -> str:
+            self.seen.append(caller())
+            return "ran"
+
+        async def items(_camera_id: str) -> AsyncIterator[int]:
+            self.seen.append(caller())
+            yield 1
+
+        async def watch(_camera_id: str, _callback: Any) -> Any:
+            self.seen.append(caller())
+            return None
+
+        async def frames(_camera_id: str, _callbacks: Any) -> AsyncIterator[None]:
+            self.seen.append(caller())
+            yield
+
+        return {"call": call, "plain": plain, "items": items, "watch": watch, "frames": frames}
+
+
+async def answer(nc: DrainNC, kind: str, headers: bytes = b"") -> dict[str, Any]:
+    method, params, reply = KINDS[kind]
+    await send(nc, f"rpc.who.{method}", encode({"id": "r1", "method": "call", "params": params}), headers)
+    await until(lambda: any(p["subject"] == reply for p in nc.published))
+    return decode(next(p["data"] for p in nc.published if p["subject"] == reply))
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        (b"", None),
+        (header_block((CALLER_ACCESS_HEADER, "h1")), None),
+        (header_block((CALLER_USER_HEADER, "u1")), RPCCaller(False, "u1")),
+        (USER, USER_CALLER),
+        (header_block(VIEWER), RPCCaller(True)),
+        (
+            header_block(
+                (CALLER_ROLE_HEADER, "admin"),
+                (CALLER_USER_HEADER, "boss"),
+                (CALLER_ACCESS_HEADER, "all"),
+                VIEWER,
+                (CALLER_USER_HEADER, "u1"),
+                (CALLER_ACCESS_HEADER, "h1"),
+            ),
+            USER_CALLER,
+        ),
+    ],
+    ids=[
+        "server",
+        "access without a user",
+        "admin",
+        "viewer",
+        "viewer of an old server",
+        "forged",
+    ],
+)
+def test_the_caller_of_a_call(headers: bytes, expected: RPCCaller | None) -> None:
+    async def run() -> None:
+        client, nc = make_client()
+        who = Who()
+        await client.register_handler("who", who.handlers())
+        await answer(nc, "call", headers)
+        assert who.seen == [expected]
+
+    asyncio.run(run())
+
+
+def test_two_calls_at_once_keep_their_callers() -> None:
+    async def run() -> None:
+        client, nc = make_client()
+        who = Who()
+        await client.register_handler("who", who.handlers(), concurrency={"call": 2})
+        body = encode({"id": "r1", "method": "call", "params": ["cam1"]})
+        await asyncio.gather(
+            *(send(nc, "rpc.who.call", body, header_block(VIEWER, (CALLER_USER_HEADER, u))) for u in "ab")
+        )
+        await until(lambda: len(who.seen) == 2)
+        assert sorted(str(c.user_id) for c in who.seen if c) == ["a", "b"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("slow", [False, True], ids=["at once", "slow"])
+@pytest.mark.parametrize("allowed", [True, False], ids=["allowed", "refused"])
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"namespace_subscription": True}, {"drop_expired": True}, {"concurrency": {"call": 2}}],
+    ids=["per method", "namespace", "drop expired", "concurrent"],
+)
+@pytest.mark.parametrize("kind", KINDS)
+def test_authorize_decides_before_the_method_runs(
+    kind: str, options: dict[str, Any], allowed: bool, slow: bool
+) -> None:
+    async def run() -> None:
+        client, nc = make_client()
+        who = Who()
+        asked: list[tuple[str, Any, RPCCaller]] = []
+
+        def decide(method: str, args: list[Any], current: RPCCaller) -> None:
+            asked.append((method, args[0], current))
+            if not allowed:
+                raise RPCException("FORBIDDEN", "no")
+
+        async def decide_late(method: str, args: list[Any], current: RPCCaller) -> None:
+            await asyncio.sleep(0.001)
+            decide(method, args, current)
+
+        authorize = decide_late if slow else decide
+        await client.register_handler("who", who.handlers(), authorize=authorize, **options)
+        response = await answer(nc, kind, USER)
+        assert asked == [(KINDS[kind][0], "cam1", USER_CALLER)]
+        if allowed:
+            assert response.get("error") is None
+            if kind in ("call", "sync call", "callback"):
+                assert who.seen == [USER_CALLER]
+        else:
+            assert response["error"]["code"] == "FORBIDDEN"
+            assert who.seen == []
+
+    asyncio.run(run())
+
+
+def test_authorize_is_not_asked_for_the_server() -> None:
+    async def run() -> None:
+        client, nc = make_client()
+
+        def refuse(*_args: Any) -> None:
+            raise RPCException("FORBIDDEN", "no")
+
+        await client.register_handler("who", Who().handlers(), authorize=refuse)
+        assert (await answer(nc, "call"))["result"] == "ran"
+
+    asyncio.run(run())

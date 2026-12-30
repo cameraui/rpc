@@ -36,6 +36,7 @@ export interface RPCClient {
       orphanProbe?: OrphanProbeOptions | false;
       namespaceSubscription?: boolean;
       dropExpired?: boolean | string[];
+      authorize?: AuthorizeCall;
     },
   ): Promise<() => Promise<void>>;
   callWithCallback<TResponse = any>(subject: string, args: any[], callback: (value: TResponse) => void | Promise<void>): Promise<() => void>;
@@ -63,6 +64,14 @@ export interface RPCClient {
     options: { preferredId?: string; timeout?: number; isolatedConnection?: true },
   ): Promise<{ proxy: Promisify<T>; close: () => Promise<void> }>;
 }
+
+export interface RPCCaller {
+  viewer: boolean;
+  userId?: string;
+  access?: string;
+}
+
+export type AuthorizeCall = (method: string, args: unknown[], caller: RPCCaller) => void | Promise<void>;
 
 export interface RPCAuthOptions {
   user: string;
@@ -183,6 +192,8 @@ export interface ProxyCallOptions {
   };
 
   timeout?: number; // ms per attempt
+
+  onBehalfOf?: { userId: string; access: string }; // only plain calls carry it
 }
 
 export interface RPCCallTiming {

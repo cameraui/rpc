@@ -34,7 +34,7 @@ type subscriptionEntry struct {
 	pattern    string
 	queue      string
 	handler    func(data []byte)
-	routed     func(subject string, data []byte, viewer bool)
+	routed     func(subject string, data []byte, caller *Caller)
 	rawHandler func(msg *nats.Msg)
 	opts       []func(*nats.Subscription)
 	sub        *nats.Subscription
@@ -622,24 +622,24 @@ func (c *Client) entryHandler(entry *subscriptionEntry) nats.MsgHandler {
 		}
 		return laneOf(subject)
 	}
-	deliver := func(subject string, data []byte, viewer bool, connID string) {
+	deliver := func(subject string, data []byte, caller *Caller, connID string) {
 		if routed == nil {
 			handler(data)
 			return
 		}
 		// a proxy without the connection header predates the check
-		if viewer && connID != "" && !boundToConnection(data, connID) {
+		if caller != nil && caller.Viewer && connID != "" && !boundToConnection(data, connID) {
 			return
 		}
-		routed(subject, data, viewer)
+		routed(subject, data, caller)
 	}
 	return func(msg *nats.Msg) {
 		chunkType := ""
-		viewer := false
+		var caller *Caller
 		connID := ""
 		if msg.Header != nil {
 			chunkType = msg.Header.Get("x-chunked-transfer")
-			viewer = slices.Contains(msg.Header.Values(CallerRoleHeader), viewerRole)
+			caller = callerFromHeader(msg.Header)
 			connID = msg.Header.Get(CallerConnHeader)
 		}
 
@@ -652,7 +652,7 @@ func (c *Client) entryHandler(entry *subscriptionEntry) nats.MsgHandler {
 			subject := msg.Subject
 			scope.loadLane(lane(subject), c.Options.MaxTransferSize, c.chunkBudget).StartReceiving(
 				hdr.TransferID, hdr.TotalChunks,
-				func(data []byte) { deliver(subject, data, viewer, connID) },
+				func(data []byte) { deliver(subject, data, caller, connID) },
 				func(err error) {},
 				hdr.TotalSize, hdr.ChunkSize,
 			)
@@ -671,7 +671,7 @@ func (c *Client) entryHandler(entry *subscriptionEntry) nats.MsgHandler {
 			cm.ProcessChunk(chunk)
 
 		default:
-			deliver(msg.Subject, msg.Data, viewer, connID)
+			deliver(msg.Subject, msg.Data, caller, connID)
 		}
 	}
 }
