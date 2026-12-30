@@ -138,6 +138,20 @@ describe('a viewer call', () => {
     expect(await served(request, ON_C1, { namespaceSubscription: true })).toEqual([]);
   });
 
+  it.each([1, 'viewer', null])('does not run for a payload that can not carry its caller: %j', async (payload) => {
+    const { client, nc } = createClient();
+    const run = vi.fn(async () => true);
+    await client.registerHandler('who', { run });
+    const { callback } = nc.subs.find((s) => s.pattern === 'rpc.who.run')!;
+
+    callback(null, { subject: 'rpc.who.run', data: encode(payload), headers: ON_C1 });
+    await sleep(5);
+    expect(run).not.toHaveBeenCalled();
+    callback(null, { subject: 'rpc.who.run', data: encode({ id: 'c1.1', method: 'call', params: [] }), headers: ON_C1 });
+    await sleep(5);
+    expect(run).toHaveBeenCalledOnce();
+  });
+
   it('is served as before from a proxy that sends no connection', async () => {
     expect(await served({ id: 'c2.1', method: 'viewer', params: [] }, VIEWER)).toContain('rpc.reply.c2.1');
   });

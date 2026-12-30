@@ -113,7 +113,9 @@ func boundToConnection(data []byte, connID string) bool {
 	// the subject ends in the id of the call, any other would feed someone else's stream
 	_, isStream := setup["__stream"]
 	if subject, ok := setup["__streamSubject"]; ok || isStream {
-		return hasID && ownSubject(subject, streamSubjectPrefix) && strings.HasSuffix(subject.(string), "."+id.(string))
+		if !hasID || !ownSubject(subject, streamSubjectPrefix) || !strings.HasSuffix(subject.(string), "."+id.(string)) {
+			return false
+		}
 	}
 	if iteratorID, ok := setup["__iteratorId"]; ok && !ownSubject(iteratorID, own) {
 		return false

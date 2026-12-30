@@ -155,6 +155,8 @@ func TestViewerCallIsBoundToItsConnection(t *testing.T) {
 		{"own stream", "stream", map[string]any{"id": "c1.4", "params": map[string]any{"__stream": true, "__streamSubject": "stream.x.c1.4", "args": []any{}}}, onC1, true},
 		{"foreign stream", "stream", map[string]any{"id": "c1.4", "params": map[string]any{"__stream": true, "__streamSubject": "stream.x.c2.4", "args": []any{}}}, onC1, false},
 		{"stream of another call", "stream", map[string]any{"id": "c1.4", "params": map[string]any{"__stream": true, "__streamSubject": "stream.x.c1.5", "args": []any{}}}, onC1, false},
+		{"own stream subject on a foreign callback", "viewer", map[string]any{"id": "c1.4", "params": map[string]any{"__callback": true, "__streamSubject": "stream.x.c1.4", "__callbackSubject": "rpc.cb.c2.3", "args": []any{}}}, onC1, false},
+		{"own stream subject on a foreign iterator", "stream", map[string]any{"id": "c1.4", "params": []any{map[string]any{"__pullIterator": true, "__streamSubject": "stream.x.c1.4", "__iteratorId": "c2.2", "args": []any{}}}}, onC1, false},
 		{"stream without an id", "stream", map[string]any{"params": map[string]any{"__stream": true, "__streamSubject": "stream.x.c1.4", "args": []any{}}}, onC1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

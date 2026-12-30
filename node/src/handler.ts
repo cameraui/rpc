@@ -70,9 +70,10 @@ export function callerIsViewer(): boolean {
 }
 
 export function admitCall(data: unknown, headers: MsgHdrs | undefined): boolean {
-  if (!data || typeof data !== 'object' || !headers) return true;
-  const from = callerFrom(headers);
+  const from = headers && callerFrom(headers);
   if (!from) return true;
+  // nothing to carry the caller, the method would take it for a call of the server
+  if (!data || typeof data !== 'object') return false;
   (data as Record<symbol, RPCCaller>)[CALLER] = from;
   if (!from.viewer) return true;
   const connId = headers.get(CALLER_CONN_HEADER);

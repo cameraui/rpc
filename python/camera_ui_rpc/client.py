@@ -70,6 +70,7 @@ from .handler import (
     mark_call,
     refuse_stream,
     run_in_background,
+    session_args,
     set_up_session,
     start_stream_request,
 )
@@ -2876,11 +2877,11 @@ class RPCClient(RPCClientProtocol):
                     if is_stream_request:
                         _params = cast(dict[str, Any], params)
                         stream_subject = cast(str, _params["__streamSubject"])
-                        args = cast(list[Any], _params.get("args", []))
 
                         # streams run in their own task, awaiting them would block the next messages of the subscription
                         stream_id = cast(str, message["id"])
                         try:
+                            args = session_args(_params)
                             await authorize_call(authorize, method, args)
                         except Exception as e:
                             await refuse_stream(client, stream_id, stream_subject, format_error_dict(e))
@@ -2905,7 +2906,7 @@ class RPCClient(RPCClientProtocol):
                         client._track_session(client.stream_cleanups, stream_id, stream_cleanup)
                         return  # no reply for a stream request
                     elif is_pull_iterator:
-                        args = cast(list[Any], pull_params.get("args", []))
+                        args = session_args(pull_params)
                         iterator_id = cast(str, pull_params.get("__iteratorId", message["id"]))
                         await authorize_call(authorize, method, args)
                         cleanup = await set_up_session(
@@ -2935,7 +2936,7 @@ class RPCClient(RPCClientProtocol):
                         reply_subject = f"rpc.reply.{message['id']}"
                         await client.publish(reply_subject, response)
                     elif is_pull_callback:
-                        pc_args = cast(list[Any], pc_params.get("args", []))
+                        pc_args = session_args(pc_params)
                         pc_iterator_id = cast(str, pc_params.get("__iteratorId", message["id"]))
                         pc_callback_subject = cast(str, pc_params.get("__callbackSubject", ""))
                         pc_oneway_methods = cast(list[str], pc_params.get("__onewayMethods", []))
@@ -2984,7 +2985,7 @@ class RPCClient(RPCClientProtocol):
                             params[0] if isinstance(params, list) and params[0].get("__callback") else params,
                         )
                         callback_subject = cast(str, _cb_params["__callbackSubject"])
-                        cb_args = cast(list[Any], _cb_params.get("args", []))
+                        cb_args = session_args(_cb_params)
                         await authorize_call(authorize, method, cb_args)
 
                         cb_cleanup = await set_up_session(

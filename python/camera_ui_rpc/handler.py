@@ -129,11 +129,12 @@ def _bound_to_connection(message: dict[str, Any], conn_id: str) -> bool:
     # the subject ends in the id of the call, any other would feed someone else's stream
     if "__stream" in fields or "__streamSubject" in fields:
         subject = fields.get("__streamSubject")
-        return (
+        if not (
             "id" in message
             and _own_subject(subject, STREAM_SUBJECT_PREFIX)
             and str(subject).endswith(f".{message['id']}")
-        )
+        ):
+            return False
     if "__iteratorId" in fields and not _own_subject(fields["__iteratorId"], own):
         return False
     if "__callbackSubject" not in fields:
@@ -496,6 +497,16 @@ async def handle_stream_request(
 ) -> None:
     _, task = start_stream_request(handler, args, stream_subject, request_id, client, io_pool)
     await asyncio.wait((task,))
+
+
+def session_args(params: dict[str, Any]) -> list[Any]:
+    args = params.get("args")
+    if args is None:
+        return []
+    # a map would hand the check its values and the handler its keys
+    if not isinstance(args, list):
+        raise create_error(ErrorCode.INVALID_PARAMS, "args must be a list")
+    return cast(list[Any], args)
 
 
 def call_args(params: Any) -> list[Any]:

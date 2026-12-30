@@ -245,6 +245,28 @@ def test_a_viewer_call_is_answered_under_its_own_connection(request_: dict[str, 
             "params": {"__stream": True, "__streamSubject": "stream.x.c1.5", "args": []},
         },
         {"method": "viewer", "params": {"__stream": True, "__streamSubject": "stream.x.c1.4", "args": []}},
+        {
+            "id": "c1.4",
+            "method": "watch",
+            "params": {
+                "__callback": True,
+                "__streamSubject": "stream.x.c1.4",
+                "__callbackSubject": "rpc.cb.c2.3",
+                "args": [],
+            },
+        },
+        {
+            "id": "c1.4",
+            "method": "pull",
+            "params": [
+                {
+                    "__pullIterator": True,
+                    "__streamSubject": "stream.x.c1.4",
+                    "__iteratorId": "c2.2",
+                    "args": [],
+                }
+            ],
+        },
     ],
     ids=[
         "foreign id",
@@ -255,6 +277,8 @@ def test_a_viewer_call_is_answered_under_its_own_connection(request_: dict[str, 
         "foreign stream",
         "stream of another call",
         "stream without an id",
+        "own stream subject on a foreign callback",
+        "own stream subject on a foreign iterator",
     ],
 )
 def test_a_viewer_call_bound_to_another_connection_is_dropped(request_: dict[str, Any]) -> None:
@@ -417,6 +441,30 @@ def test_authorize_decides_before_the_method_runs(
         else:
             assert response["error"]["code"] == "FORBIDDEN"
             assert who.seen == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("args", [{"cam2": None, 0: "cam1"}, "cam1"], ids=["map", "text"])
+@pytest.mark.parametrize("kind", ["pull", "callback", "pull callback", "stream"])
+def test_a_session_needs_a_list_of_arguments(kind: str, args: Any) -> None:
+    async def run() -> None:
+        client, nc = make_client()
+        who = Who()
+        asked: list[Any] = []
+        await client.register_handler("who", who.handlers(), authorize=lambda *call: asked.append(call))
+
+        method, params, reply = KINDS[kind]
+        setup = {**(params[0] if isinstance(params, list) else params), "args": args}
+        body = encode(
+            {"id": "r1", "method": "call", "params": [setup] if isinstance(params, list) else setup}
+        )
+        await send(nc, f"rpc.who.{method}", body, USER)
+        await until(lambda: any(p["subject"] == reply for p in nc.published))
+        response = decode(next(p["data"] for p in nc.published if p["subject"] == reply))
+        assert response["error"]["code"] == "INVALID_PARAMS"
+        assert asked == []
+        assert who.seen == []
 
     asyncio.run(run())
 
